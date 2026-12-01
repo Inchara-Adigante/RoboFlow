@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 *.pyc
 .env
+
+# Redis snapshot written when redis-server runs in the project folder
+*.rdb
