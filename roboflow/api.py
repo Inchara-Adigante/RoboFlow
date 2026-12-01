@@ -4,6 +4,7 @@ RoboFlow API.
 Run:  uvicorn roboflow.api:app --reload      then open http://localhost:8000/docs
 The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/warehouse_50x50.txt, sized for 10 robots).
 """
+import logging
 import os
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
@@ -11,17 +12,21 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from psycopg.rows import dict_row
+import redis
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
 from roboflow import store
 from roboflow.grid import Warehouse
 from roboflow.pathfinding import astar
+from roboflow.queue import TaskQueue
 
 LAYOUT = Path(os.getenv("ROBOFLOW_LAYOUT", Path(__file__).resolve().parents[1] / "layouts" / "warehouse_50x50.txt"))
 warehouse = Warehouse.from_file(LAYOUT)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql:///roboflow")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+log = logging.getLogger("roboflow")
 
 
 @asynccontextmanager
@@ -29,6 +34,9 @@ async def lifespan(app: FastAPI):
     # A pool, so 100 concurrent requests share ~20 connections instead of opening one each.
     app.state.pool = ConnectionPool(DATABASE_URL, min_size=2, max_size=20, open=True,
                                     kwargs={"autocommit": True, "row_factory": dict_row})
+    app.state.queue = TaskQueue.from_url(REDIS_URL)
+    with app.state.pool.connection() as con:          # PostgreSQL is the truth: make sure Redis agrees
+        app.state.queue.rebuild(store.waiting_tasks(con))
     yield
     app.state.pool.close()
 
@@ -40,6 +48,10 @@ app = FastAPI(title="RoboFlow", version="0.2.0", lifespan=lifespan,
 def get_con(request: Request) -> Iterator:
     with request.app.state.pool.connection() as con:
         yield con
+
+
+def get_queue(request: Request) -> TaskQueue:
+    return request.app.state.queue
 
 
 class RouteRequest(BaseModel):
@@ -55,6 +67,11 @@ class NewTask(BaseModel):
     priority: int = Field(3, ge=1, le=5, description="1 = most urgent, 5 = least")
     request_id: str | None = Field(None, min_length=8, max_length=100,
                                    description="Send the same id when retrying, so the task is created once")
+
+
+class RobotReport(BaseModel):
+    robot_id: str = Field(min_length=1, max_length=20, examples=["R1"])
+    reason: str | None = Field(None, max_length=200, examples=["gripper jammed"])
 
 
 @app.get("/health")
@@ -86,7 +103,7 @@ def plan_route(req: RouteRequest) -> dict:
 
 
 @app.post("/tasks", status_code=201)
-def create_task(req: NewTask, response: Response, con=Depends(get_con)) -> dict:
+def create_task(req: NewTask, response: Response, con=Depends(get_con), queue=Depends(get_queue)) -> dict:
     """Queue an inventory move: pick from a rack, deliver to a packing station."""
     rack, dest = req.rack.upper(), req.destination.upper()
     if rack not in warehouse.racks:
@@ -99,6 +116,12 @@ def create_task(req: NewTask, response: Response, con=Depends(get_con)) -> dict:
     task, created = store.create_task(con, rack, dest, req.priority, r.moves, req.request_id)
     if not created:
         response.status_code = 200
+        return task
+    try:
+        queue.enqueue(task["task_id"], task["priority"], int(task["created_at"].timestamp() * 1000))
+    except redis.RedisError:
+        # The task is safe in PostgreSQL; the queue is rebuilt from it on startup.
+        log.warning("Redis unavailable; task %s will be queued on the next rebuild", task["task_id"])
     return task
 
 
@@ -117,10 +140,64 @@ def get_task(task_id: int, con=Depends(get_con)) -> dict:
 
 
 @app.post("/tasks/{task_id}/cancel")
-def cancel_task(task_id: int, con=Depends(get_con)) -> dict:
+def cancel_task(task_id: int, con=Depends(get_con), queue=Depends(get_queue)) -> dict:
     try:
-        return store.cancel_task(con, task_id)
+        task = store.cancel_task(con, task_id)
+        queue.ack(task_id)
+        return task
     except store.NotFound as e:
         raise HTTPException(404, str(e)) from e
     except store.Conflict as e:
         raise HTTPException(409, str(e)) from e
+
+
+@app.post("/robots/{robot_id}/claim", response_model=None)
+def claim_task(robot_id: str, lease_seconds: float = Query(30, gt=0, le=600), con=Depends(get_con),
+               queue=Depends(get_queue)) -> Response | dict:
+    """A free robot asks for work: it gets the most urgent task, leased for lease_seconds. 204 if none."""
+    while (task_id := queue.claim(robot_id, lease_seconds)) is not None:
+        task = store.assign_task(con, task_id, robot_id)
+        if task:
+            return task
+        queue.ack(task_id)            # cancelled in the meantime: drop it and try the next one
+    return Response(status_code=204)
+
+
+@app.post("/tasks/{task_id}/complete")
+def complete_task(task_id: int, report: RobotReport, con=Depends(get_con), queue=Depends(get_queue)) -> dict:
+    try:
+        store.complete_task(con, task_id, report.robot_id)
+    except store.NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except store.Conflict as e:
+        raise HTTPException(409, str(e)) from e
+    queue.ack(task_id)
+    return store.get_task(con, task_id)
+
+
+@app.post("/tasks/{task_id}/fail")
+def fail_task(task_id: int, report: RobotReport, con=Depends(get_con), queue=Depends(get_queue)) -> dict:
+    """A robot couldn't finish: the task is retried by the next free robot, up to 3 attempts in total."""
+    try:
+        retry, priority = store.fail_task(con, task_id, report.robot_id, report.reason or "unknown")
+    except store.NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except store.Conflict as e:
+        raise HTTPException(409, str(e)) from e
+    if retry:
+        queue.release(task_id, priority)
+    else:
+        queue.ack(task_id)
+    return store.get_task(con, task_id)
+
+
+@app.post("/maintenance/requeue-expired")
+def requeue_expired(con=Depends(get_con), queue=Depends(get_queue)) -> dict:
+    """Put tasks back whose robot stopped responding before its lease ran out (run every few seconds)."""
+    ids = queue.requeue_expired()
+    return {"requeued": store.return_to_queue(con, ids, "lease expired: robot stopped responding"), "task_ids": ids}
+
+
+@app.get("/queue")
+def queue_status(con=Depends(get_con), queue=Depends(get_queue)) -> dict:
+    return {"redis": queue.depth(), "tasks": store.status_counts(con)}
