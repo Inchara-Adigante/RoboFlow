@@ -1,0 +1,40 @@
+{
+  "intake": {
+    "requests": 1000,
+    "concurrency": 100,
+    "seconds": 2.46,
+    "requests_per_sec": 407,
+    "p50_ms": 214.1,
+    "p95_ms": 277.3,
+    "p99_ms": 294.3,
+    "max_ms": 325.4,
+    "errors": 0,
+    "queue_after": {
+      "redis": {
+        "ready": 1000,
+        "leased": 0
+      },
+      "tasks": {
+        "queued": 1000
+      }
+    }
+  },
+  "robots": {
+    "robots": 10,
+    "tasks_completed": 1000,
+    "unique": 1000,
+    "seconds": 5.05,
+    "tasks_per_sec": 198,
+    "claim_complete_p50_ms": 49.5,
+    "claim_complete_p95_ms": 63.1,
+    "queue_after": {
+      "redis": {
+        "ready": 0,
+        "leased": 0
+      },
+      "tasks": {
+        "completed": 1000
+      }
+    }
+  }
+}

@@ -6,8 +6,8 @@
 avoid racks, obstacles and each other, and carry inventory between storage racks and packing stations, coordinated by
 a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 
-> **Status: in progress.** The 50 × 50 warehouse and A\* routing are built and tested; the task backend and the
-> multi-robot simulation are next (see the [roadmap](#roadmap)).
+> **Status: in progress.** The 50 × 50 warehouse, A\* routing and the task backend (REST API, Redis queue,
+> PostgreSQL) are built, tested and benchmarked; the multi-robot simulation is next (see the [roadmap](#roadmap)).
 
 ## Targets
 
@@ -16,9 +16,9 @@ a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 | **10 concurrent autonomous robots** across a **50 × 50 grid** | Grid ✅ (1,050 racks, 6 packing stations, 10 chargers) · robots: stage 3 |
 | **A\* pathfinding and obstacle avoidance** | ✅ 0.15 ms per route on the 50 × 50 grid |
 | **Dynamic task allocation** (each task goes to the best free robot) | Stage 3 |
-| **100 concurrent task requests** through the REST API | Task API ✅ · Redis queue ✅ · load test next |
+| **100 concurrent task requests** through the REST API | ✅ ~405 requests/s, p95 265 ms, 0 errors, every task stored and queued once |
 | **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | ✅ Redis leased queue · PostgreSQL persistence · Docker Compose |
-| **Benchmarks:** response latency, task throughput, failure recovery | Routing benchmark ✅ · backend benchmarks planned (stage 5) |
+| **Benchmarks:** response latency, task throughput, failure recovery | Routing ✅ · latency and throughput ✅ · failure recovery: stage 4 |
 
 ## Architecture
 
@@ -155,14 +155,34 @@ At 0.15 ms per route, re-planning for 10 robots after every move costs about 1.5
 
 The heuristic points the search straight at the goal: 85× fewer cells explored for the same optimal route.
 
-## Benchmarks (planned)
+## Backend benchmarks
 
-| Measure | How it will be measured |
+`python scripts/load_test.py` starts the API (uvicorn, 1 worker) against a scratch PostgreSQL database and Redis,
+then measures. Results on a 4-CPU machine with the load generator on the same machine (median of 3 runs; raw numbers
+in [docs/load_test_results.json](docs/load_test_results.json)):
+
+| Benchmark | Result |
 |---|---|
-| **Response latency** | p50 / p95 / p99 of `POST /tasks` with 100 concurrent clients |
-| **Task throughput** | Tasks completed per simulated minute with 10 robots, vs. number of robots (1, 5, 10) |
-| **Routing efficiency** | Distance per task vs. the shortest possible, time spent waiting for other robots |
-| **Failure recovery** | Time until a failed robot's task is picked up again; tasks lost (target: 0) |
+| **Task intake:** 1,000 `POST /tasks` from **100 concurrent clients** | **~405 requests/s**; latency p50 218 ms, p95 265 ms, p99 283 ms; **0 errors** |
+| Afterwards | All 1,000 tasks in PostgreSQL and in the Redis queue, **each exactly once** |
+| **Robot throughput:** 10 robots claim and complete until the queue is empty | **~195 tasks/s**; claim + complete p50 50 ms; 1,000 completed, **0 duplicates** |
+| Single request, no load | `POST /tasks` 3.6 ms, claim 2.8 ms, complete 3.3 ms |
+
+Reading the numbers: one request costs ~3.6 ms; under load, the latency is queueing. 100 clients sharing ~400
+requests/s wait ~250 ms each (Little's law), which is what the p50–p95 show. More server processes raise throughput
+(4 workers: ~580 requests/s, p95 137 ms), but in this environment the multi-process mode added a fixed ~44 ms to
+every request, even `/health`; that's a deployment setting to tune, not application logic.
+
+**What the load test found.** The first run deadlocked: requests timed out after 30 s waiting for a database
+connection. Each endpoint held its connection in a FastAPI `yield` dependency, whose cleanup runs on the same
+40-thread pool. With 100 concurrent requests, all 40 threads were waiting for one of the 20 connections, and the
+connections could only be returned by cleanups that had no thread to run on. The fix: every endpoint borrows a
+connection only around its own database calls (`with pool.connection()`), and returns it before responding. Two
+tests now fire 100 concurrent requests on every CI run: 100 different tasks, and 100 retries of the same request
+(one task created, 99 get it back).
+
+Still planned: **failure-recovery benchmarks** (time until a failed robot's task is picked up again, tasks lost:
+target 0) with the simulated robots of stages 3–4, and routing efficiency under traffic.
 
 ## Roadmap
 
@@ -170,10 +190,10 @@ The heuristic points the search straight at the goal: 85× fewer cells explored 
 |---|---|---|
 | **0. Setup** | Project structure, API skeleton, Docker Compose (API, Redis, PostgreSQL), CI | ✅ Done |
 | **1. Warehouse + A\*** | 50 × 50 grid with racks, pick faces, packing and charging stations; A\* routing around obstacles | ✅ Done |
-| **2. Task backend** | REST API for tasks ("bring rack B2 to packing station P1"), Redis task queue, PostgreSQL persistence | Next |
-| **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the best free robot; time-reserved cells so robots never collide or deadlock | Planned |
+| **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
+| **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the best free robot; time-reserved cells so robots never collide or deadlock | Next |
 | **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | Planned |
-| **5. Benchmarks + monitoring** | 100 concurrent task requests: latency, throughput and recovery benchmarks; live metrics | Planned |
+| **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Planned |
 
 ## Run it
 
@@ -181,7 +201,7 @@ The heuristic points the search straight at the goal: 85× fewer cells explored 
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 47 tests (needs PostgreSQL and Redis running)
+make test      # 49 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies
@@ -189,6 +209,7 @@ the migrations on start and reports healthy once `/ready` sees both services.
 
 ```bash
 python scripts/benchmark_routes.py     # routing benchmark on the 50 x 50 warehouse
+python scripts/load_test.py            # 1,000 task requests from 100 concurrent clients, then 10 robots
 python scripts/make_layout.py          # regenerate the default layout
 ```
 
