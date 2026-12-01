@@ -1,24 +1,27 @@
+"""API: health, the default 50 x 50 warehouse, and route planning."""
 from fastapi.testclient import TestClient
 
 from roboflow.api import app
 
+client = TestClient(app)
+
 
 def test_health():
-    assert TestClient(app).get("/health").json() == {"status": "ok"}
+    assert client.get("/health").json() == {"status": "ok"}
 
 
-def test_warehouse_endpoint():
-    w = TestClient(app).get("/warehouse").json()
-    assert (w["width"], w["height"], w["racks"]) == (20, 10, 48)
-    assert w["packing_stations"]["P1"] == [9, 9] and len(w["layout"]) == 10
+def test_default_warehouse_is_50_by_50_for_10_robots():
+    w = client.get("/warehouse").json()
+    assert (w["width"], w["height"], w["racks"]) == (50, 50, 1050)
+    assert len(w["packing_stations"]) == 6 and len(w["chargers"]) == 10       # one dock per robot
+    assert w["packing_stations"]["P1"] == [49, 4] and len(w["layout"]) == 50
 
 
 def test_route_endpoint():
-    c = TestClient(app)
-    r = c.post("/routes", json={"origin": "c1", "destination": "r2", "turn_cost": 1}).json()
-    assert (r["origin"], r["destination"], r["moves"], r["turns"]) == ("C1", "R2", 26, 1)
-    assert r["path"][0] == [9, 0] and r["picture"][9].startswith("S")
-    assert c.post("/routes", json={"origin": "C1", "destination": "Z99"}).status_code == 404
-    walled = c.post("/routes", json={"origin": "C1", "destination": "P1",
-                                     "avoid": [[8, 0], [9, 1]]})          # box the charger in
-    assert walled.status_code == 409
+    r = client.post("/routes", json={"origin": "c1", "destination": "b3", "turn_cost": 1}).json()
+    assert (r["origin"], r["destination"], r["moves"], r["turns"]) == ("C1", "B3", 49, 1)
+    assert r["path"][0] == [2, 49] and r["picture"][2].endswith("S")
+    assert client.post("/routes", json={"origin": "C1", "destination": "Z99"}).status_code == 404
+    boxed_in = client.post("/routes", json={"origin": "C1", "destination": "P1",
+                                            "avoid": [[1, 49], [2, 48], [3, 49]]})   # all three exits taken
+    assert boxed_in.status_code == 409

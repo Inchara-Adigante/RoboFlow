@@ -65,3 +65,14 @@ def test_render_draws_paths_and_obstacles(wh):
 def test_invalid_layouts_are_rejected(layout, message):
     with pytest.raises(LayoutError, match=message):
         Warehouse.from_text(layout)
+
+
+def test_default_50x50_layout_matches_its_generator():
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts" / "make_layout.py"
+    spec = importlib.util.spec_from_file_location("make_layout", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    wh = Warehouse.from_file(mod.OUT)
+    assert wh.rows == mod.build()
+    assert (wh.height, wh.width, len(wh.racks), len(wh.packing), len(wh.chargers)) == (50, 50, 1050, 6, 10)
