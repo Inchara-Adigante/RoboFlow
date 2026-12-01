@@ -7,7 +7,6 @@ The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/warehouse_50x5
 import logging
 import os
 import threading
-from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -70,9 +69,11 @@ app = FastAPI(title="RoboFlow", version="0.2.0", lifespan=lifespan,
               description="Intelligent warehouse robot simulator: routing, scheduling and recovery.")
 
 
-def get_con(request: Request) -> Iterator:
-    with request.app.state.pool.connection() as con:
-        yield con
+def get_pool(request: Request) -> ConnectionPool:
+    # Endpoints borrow a connection only for their own work (`with pool.connection() as con`) and return it
+    # before responding. Holding it in a yield-dependency instead deadlocks under load: FastAPI runs that
+    # dependency's cleanup on the same 40-thread pool whose threads are all waiting for a connection.
+    return request.app.state.pool
 
 
 def get_queue(request: Request) -> TaskQueue:
@@ -150,7 +151,7 @@ def plan_route(req: RouteRequest) -> dict:
 
 
 @app.post("/tasks", status_code=201)
-def create_task(req: NewTask, response: Response, con=Depends(get_con), queue=Depends(get_queue)) -> dict:
+def create_task(req: NewTask, response: Response, pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
     """Queue an inventory move: pick from a rack, deliver to a packing station."""
     rack, dest = req.rack.upper(), req.destination.upper()
     if rack not in warehouse.racks:
@@ -160,7 +161,8 @@ def create_task(req: NewTask, response: Response, con=Depends(get_con), queue=De
     r = astar(warehouse, warehouse.locate(rack), warehouse.packing[dest])
     if r is None:
         raise HTTPException(409, f"rack {rack} can't reach {dest} right now")
-    task, created = store.create_task(con, rack, dest, req.priority, r.moves, req.request_id)
+    with pool.connection() as con:                     # held only for the insert
+        task, created = store.create_task(con, rack, dest, req.priority, r.moves, req.request_id)
     if not created:
         response.status_code = 200
         return task
@@ -174,68 +176,74 @@ def create_task(req: NewTask, response: Response, con=Depends(get_con), queue=De
 
 @app.get("/tasks")
 def list_tasks(status: str | None = Query(None, pattern="^(queued|assigned|in_progress|completed|failed|cancelled)$"),
-               limit: int = Query(50, ge=1, le=500), con=Depends(get_con)) -> list[dict]:
-    return store.list_tasks(con, status, limit)
+               limit: int = Query(50, ge=1, le=500), pool=Depends(get_pool)) -> list[dict]:
+    with pool.connection() as con:
+        return store.list_tasks(con, status, limit)
 
 
 @app.get("/tasks/{task_id}")
-def get_task(task_id: int, con=Depends(get_con)) -> dict:
-    try:
-        return store.get_task(con, task_id)
-    except store.NotFound as e:
-        raise HTTPException(404, str(e)) from e
+def get_task(task_id: int, pool=Depends(get_pool)) -> dict:
+    with pool.connection() as con:
+        try:
+            return store.get_task(con, task_id)
+        except store.NotFound as e:
+            raise HTTPException(404, str(e)) from e
 
 
 @app.post("/tasks/{task_id}/cancel")
-def cancel_task(task_id: int, con=Depends(get_con), queue=Depends(get_queue)) -> dict:
-    try:
-        task = store.cancel_task(con, task_id)
-        queue.ack(task_id)
-        return task
-    except store.NotFound as e:
-        raise HTTPException(404, str(e)) from e
-    except store.Conflict as e:
-        raise HTTPException(409, str(e)) from e
+def cancel_task(task_id: int, pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
+    with pool.connection() as con:
+        try:
+            task = store.cancel_task(con, task_id)
+            queue.ack(task_id)
+            return task
+        except store.NotFound as e:
+            raise HTTPException(404, str(e)) from e
+        except store.Conflict as e:
+            raise HTTPException(409, str(e)) from e
 
 
 @app.post("/robots/{robot_id}/claim", response_model=None)
-def claim_task(robot_id: str, lease_seconds: float = Query(30, gt=0, le=600), con=Depends(get_con),
+def claim_task(robot_id: str, lease_seconds: float = Query(30, gt=0, le=600), pool=Depends(get_pool),
                queue=Depends(get_queue)) -> Response | dict:
     """A free robot asks for work: it gets the most urgent task, leased for lease_seconds. 204 if none."""
-    while (task_id := queue.claim(robot_id, lease_seconds)) is not None:
-        task = store.assign_task(con, task_id, robot_id)
-        if task:
-            return task
-        queue.ack(task_id)            # cancelled in the meantime: drop it and try the next one
-    return Response(status_code=204)
+    with pool.connection() as con:
+        while (task_id := queue.claim(robot_id, lease_seconds)) is not None:
+            task = store.assign_task(con, task_id, robot_id)
+            if task:
+                return task
+            queue.ack(task_id)            # cancelled in the meantime: drop it and try the next one
+        return Response(status_code=204)
 
 
 @app.post("/tasks/{task_id}/complete")
-def complete_task(task_id: int, report: RobotReport, con=Depends(get_con), queue=Depends(get_queue)) -> dict:
-    try:
-        store.complete_task(con, task_id, report.robot_id)
-    except store.NotFound as e:
-        raise HTTPException(404, str(e)) from e
-    except store.Conflict as e:
-        raise HTTPException(409, str(e)) from e
-    queue.ack(task_id)
-    return store.get_task(con, task_id)
+def complete_task(task_id: int, report: RobotReport, pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
+    with pool.connection() as con:
+        try:
+            store.complete_task(con, task_id, report.robot_id)
+        except store.NotFound as e:
+            raise HTTPException(404, str(e)) from e
+        except store.Conflict as e:
+            raise HTTPException(409, str(e)) from e
+        queue.ack(task_id)
+        return store.get_task(con, task_id)
 
 
 @app.post("/tasks/{task_id}/fail")
-def fail_task(task_id: int, report: RobotReport, con=Depends(get_con), queue=Depends(get_queue)) -> dict:
+def fail_task(task_id: int, report: RobotReport, pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
     """A robot couldn't finish: the task is retried by the next free robot, up to 3 attempts in total."""
-    try:
-        retry, priority = store.fail_task(con, task_id, report.robot_id, report.reason or "unknown")
-    except store.NotFound as e:
-        raise HTTPException(404, str(e)) from e
-    except store.Conflict as e:
-        raise HTTPException(409, str(e)) from e
-    if retry:
-        queue.release(task_id, priority)
-    else:
-        queue.ack(task_id)
-    return store.get_task(con, task_id)
+    with pool.connection() as con:
+        try:
+            retry, priority = store.fail_task(con, task_id, report.robot_id, report.reason or "unknown")
+        except store.NotFound as e:
+            raise HTTPException(404, str(e)) from e
+        except store.Conflict as e:
+            raise HTTPException(409, str(e)) from e
+        if retry:
+            queue.release(task_id, priority)
+        else:
+            queue.ack(task_id)
+        return store.get_task(con, task_id)
 
 
 @app.post("/maintenance/requeue-expired")
@@ -246,5 +254,6 @@ def requeue_expired(request: Request) -> dict:
 
 
 @app.get("/queue")
-def queue_status(con=Depends(get_con), queue=Depends(get_queue)) -> dict:
-    return {"redis": queue.depth(), "tasks": store.status_counts(con)}
+def queue_status(pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
+    with pool.connection() as con:
+        return {"redis": queue.depth(), "tasks": store.status_counts(con)}
