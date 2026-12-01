@@ -30,3 +30,13 @@ def api(database):
     from roboflow.api import app
     with TestClient(app) as c:                   # runs the lifespan: opens the connection pool
         yield c
+
+
+@pytest.fixture(scope="module")
+def fresh(database):
+    """Each test module starts with no tasks and an empty queue."""
+    import psycopg
+    import redis
+    with psycopg.connect(database) as con:
+        con.execute("TRUNCATE tasks RESTART IDENTITY CASCADE")
+    redis.Redis.from_url(REDIS_TEST).flushdb()

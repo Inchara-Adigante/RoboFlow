@@ -1,6 +1,7 @@
 # docker compose up --build   ->  API on http://localhost:8000/docs
-#   redis     task queues and live robot state (stage 2+)
-#   postgres  task history and results for benchmarks (stage 2+)
+#   api       applies migrations on start, then serves; healthy once /ready reports PostgreSQL and Redis
+#   redis     task queue (leases) and live robot state
+#   postgres  tasks and their event history (source of truth)
 services:
   api:
     build: .
@@ -9,6 +10,7 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       DATABASE_URL: postgresql://roboflow:roboflow@postgres:5432/roboflow
+      ROBOFLOW_REQUEUE_EVERY: "5"
     depends_on:
       redis:
         condition: service_healthy
