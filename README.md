@@ -16,8 +16,8 @@ a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 | **10 concurrent autonomous robots** across a **50 × 50 grid** | Grid ✅ (1,050 racks, 6 packing stations, 10 chargers) · robots: stage 3 |
 | **A\* pathfinding and obstacle avoidance** | ✅ 0.15 ms per route on the 50 × 50 grid |
 | **Dynamic task allocation** (each task goes to the best free robot) | Stage 3 |
-| **100 concurrent task requests** through the REST API | Stage 2 (API + Redis queue), benchmarked in stage 5 |
-| **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | Docker Compose with Redis and PostgreSQL ✅ · wired in from stage 2 |
+| **100 concurrent task requests** through the REST API | Task API ✅ · Redis queue and load test next |
+| **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | PostgreSQL persistence ✅ · Docker Compose ✅ · Redis queue next |
 | **Benchmarks:** response latency, task throughput, failure recovery | Routing benchmark ✅ · backend benchmarks planned (stage 5) |
 
 ## Architecture
@@ -37,6 +37,22 @@ flowchart LR
 
 Built so far: the warehouse model, A\* routing and the route API. Redis, PostgreSQL and the scheduler are part of
 the Docker Compose setup and are wired in during stages 2–4.
+
+## Tasks
+
+A task is an inventory move: pick from a rack, deliver to a packing station. PostgreSQL is the source of truth for
+every task's state and history.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /tasks` | Queue a task (`rack`, `destination`, `priority` 1–5). Validated against the warehouse, with its A\* route length estimated. Send a `request_id` to retry safely: the task is created once |
+| `GET /tasks?status=` | Open work, most urgent first |
+| `GET /tasks/{id}` | A task with its full event history |
+| `POST /tasks/{id}/cancel` | Cancel a task that no robot has started yet |
+
+The database rejects impossible states on its own: a finished task must have a finish time, and an assigned task
+must name its robot. Every status change is written to `task_events`, the trail used later for throughput and
+recovery benchmarks. Connections come from a pool (up to 20), so many concurrent requests share connections.
 
 ## The warehouse
 
@@ -140,8 +156,9 @@ The heuristic points the search straight at the goal: 85× fewer cells explored 
 
 ```bash
 make venv      # virtualenv + dependencies
+python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 25 tests
+make test      # 31 tests
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL.

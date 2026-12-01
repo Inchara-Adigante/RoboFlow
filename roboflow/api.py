@@ -5,19 +5,41 @@ Run:  uvicorn roboflow.api:app --reload      then open http://localhost:8000/doc
 The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/warehouse_50x50.txt, sized for 10 robots).
 """
 import os
+from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
+from roboflow import store
 from roboflow.grid import Warehouse
 from roboflow.pathfinding import astar
 
 LAYOUT = Path(os.getenv("ROBOFLOW_LAYOUT", Path(__file__).resolve().parents[1] / "layouts" / "warehouse_50x50.txt"))
 warehouse = Warehouse.from_file(LAYOUT)
 
-app = FastAPI(title="RoboFlow", version="0.1.0",
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql:///roboflow")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # A pool, so 100 concurrent requests share ~20 connections instead of opening one each.
+    app.state.pool = ConnectionPool(DATABASE_URL, min_size=2, max_size=20, open=True,
+                                    kwargs={"autocommit": True, "row_factory": dict_row})
+    yield
+    app.state.pool.close()
+
+
+app = FastAPI(title="RoboFlow", version="0.2.0", lifespan=lifespan,
               description="Intelligent warehouse robot simulator: routing, scheduling and recovery.")
+
+
+def get_con(request: Request) -> Iterator:
+    with request.app.state.pool.connection() as con:
+        yield con
 
 
 class RouteRequest(BaseModel):
@@ -25,6 +47,14 @@ class RouteRequest(BaseModel):
     destination: str = Field(examples=["P3"])
     avoid: list[tuple[int, int]] = Field(default_factory=list, description="Extra cells to keep out of, [row, col]")
     turn_cost: float = Field(0.0, ge=0, le=10, description="Extra cost per turn; > 0 prefers straighter routes")
+
+
+class NewTask(BaseModel):
+    rack: str = Field(examples=["B3"], description="Rack to pick from")
+    destination: str = Field(examples=["P1"], description="Packing station to deliver to")
+    priority: int = Field(3, ge=1, le=5, description="1 = most urgent, 5 = least")
+    request_id: str | None = Field(None, min_length=8, max_length=100,
+                                   description="Send the same id when retrying, so the task is created once")
 
 
 @app.get("/health")
@@ -53,3 +83,44 @@ def plan_route(req: RouteRequest) -> dict:
     return {"origin": req.origin.upper(), "destination": req.destination.upper(), "moves": r.moves,
             "turns": r.turns, "cost": r.cost, "cells_explored": r.expanded, "path": r.path,
             "picture": warehouse.render(r.path).splitlines()}
+
+
+@app.post("/tasks", status_code=201)
+def create_task(req: NewTask, response: Response, con=Depends(get_con)) -> dict:
+    """Queue an inventory move: pick from a rack, deliver to a packing station."""
+    rack, dest = req.rack.upper(), req.destination.upper()
+    if rack not in warehouse.racks:
+        raise HTTPException(404, f"no rack called {req.rack!r}")
+    if dest not in warehouse.packing:
+        raise HTTPException(404, f"no packing station called {req.destination!r}")
+    r = astar(warehouse, warehouse.locate(rack), warehouse.packing[dest])
+    if r is None:
+        raise HTTPException(409, f"rack {rack} can't reach {dest} right now")
+    task, created = store.create_task(con, rack, dest, req.priority, r.moves, req.request_id)
+    if not created:
+        response.status_code = 200
+    return task
+
+
+@app.get("/tasks")
+def list_tasks(status: str | None = Query(None, pattern="^(queued|assigned|in_progress|completed|failed|cancelled)$"),
+               limit: int = Query(50, ge=1, le=500), con=Depends(get_con)) -> list[dict]:
+    return store.list_tasks(con, status, limit)
+
+
+@app.get("/tasks/{task_id}")
+def get_task(task_id: int, con=Depends(get_con)) -> dict:
+    try:
+        return store.get_task(con, task_id)
+    except store.NotFound as e:
+        raise HTTPException(404, str(e)) from e
+
+
+@app.post("/tasks/{task_id}/cancel")
+def cancel_task(task_id: int, con=Depends(get_con)) -> dict:
+    try:
+        return store.cancel_task(con, task_id)
+    except store.NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except store.Conflict as e:
+        raise HTTPException(409, str(e)) from e
