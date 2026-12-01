@@ -6,7 +6,28 @@
 avoid racks, obstacles and each other, and carry inventory between storage racks and fulfillment stations. When a
 robot fails, its task is recovered and retried.
 
-> **Status:** project setup. The warehouse grid and A\* pathfinding are next.
+> **Status:** the warehouse grid is in place; A\* pathfinding is next.
+
+## The warehouse
+
+Layouts are plain text, so a new warehouse is one file. The sample in [layouts/small.txt](layouts/small.txt):
+
+```
+....................      .  floor / aisle
+.##.##.##.##.##.##..      #  storage rack (48 here, named like spreadsheet cells: B2, C3, ...)
+.##.##.##.##.##.##..      X  wall or pillar
+....................      P  packing station (P1-P3)
+.##.##.##.##.##.##..      C  charging dock (C1-C2)
+.##.##.##.##.##.##..
+....................
+.......X......X.....
+....................
+C..C.....P....P....P
+```
+
+Robots move one cell at a time (up, down, left, right). They pick from a rack's *pick face*, the free aisle cell
+next to it. Temporary obstacles (a dropped box, a cleaning crew) can block any floor cell. Layouts are validated:
+ragged rows, unknown cells, no packing station, or racks nobody can reach are rejected with a clear message.
 
 ## Roadmap
 
