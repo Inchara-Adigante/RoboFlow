@@ -16,8 +16,8 @@ a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 | **10 concurrent autonomous robots** across a **50 × 50 grid** | Grid ✅ (1,050 racks, 6 packing stations, 10 chargers) · robots: stage 3 |
 | **A\* pathfinding and obstacle avoidance** | ✅ 0.15 ms per route on the 50 × 50 grid |
 | **Dynamic task allocation** (each task goes to the best free robot) | Stage 3 |
-| **100 concurrent task requests** through the REST API | Task API ✅ · Redis queue and load test next |
-| **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | PostgreSQL persistence ✅ · Docker Compose ✅ · Redis queue next |
+| **100 concurrent task requests** through the REST API | Task API ✅ · Redis queue ✅ · load test next |
+| **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | ✅ Redis leased queue · PostgreSQL persistence · Docker Compose |
 | **Benchmarks:** response latency, task throughput, failure recovery | Routing benchmark ✅ · backend benchmarks planned (stage 5) |
 
 ## Architecture
@@ -49,6 +49,26 @@ every task's state and history.
 | `GET /tasks?status=` | Open work, most urgent first |
 | `GET /tasks/{id}` | A task with its full event history |
 | `POST /tasks/{id}/cancel` | Cancel a task that no robot has started yet |
+
+### Robots and the Redis queue
+
+| Endpoint | What it does |
+|---|---|
+| `POST /robots/{id}/claim?lease_seconds=30` | A free robot gets the most urgent task (oldest first within a priority), leased to it; 204 if there's none |
+| `POST /tasks/{id}/complete` | The robot holding the task finished it |
+| `POST /tasks/{id}/fail` | The robot couldn't finish; the task is retried by the next free robot, up to 3 attempts in total |
+| `POST /maintenance/requeue-expired` | Tasks whose robot went silent past its lease go back to the front of their priority |
+| `GET /queue` | Redis queue depth (ready, leased) and task counts by status |
+
+How the queue stays correct:
+
+- **One robot per task.** Claiming is a single Lua script in Redis (take the best ready task, move it to the leased
+  set), so concurrent claims can't hand out the same task. Tested with 50 robots claiming 200 tasks at once: every task
+  exactly once.
+- **No lost work.** A claimed task is leased, not removed. If the robot crashes, the lease expires and the task is
+  requeued; a robot that reports back after losing its lease is refused, so the task is never done twice.
+- **PostgreSQL is the source of truth.** A task is saved before it's queued. If Redis is down when a task arrives, or
+  Redis loses its data, the queue is rebuilt from the database on startup.
 
 The database rejects impossible states on its own: a finished task must have a finish time, and an assigned task
 must name its robot. Every status change is written to `task_events`, the trail used later for throughput and
@@ -158,7 +178,7 @@ The heuristic points the search straight at the goal: 85× fewer cells explored 
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 31 tests
+make test      # 43 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL.
