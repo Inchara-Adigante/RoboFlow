@@ -2,7 +2,7 @@
 RoboFlow API.
 
 Run:  uvicorn roboflow.api:app --reload      then open http://localhost:8000/docs
-The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/small.txt).
+The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/warehouse_50x50.txt, sized for 10 robots).
 """
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from roboflow.grid import Warehouse
 from roboflow.pathfinding import astar
 
-LAYOUT = Path(os.getenv("ROBOFLOW_LAYOUT", Path(__file__).resolve().parents[1] / "layouts" / "small.txt"))
+LAYOUT = Path(os.getenv("ROBOFLOW_LAYOUT", Path(__file__).resolve().parents[1] / "layouts" / "warehouse_50x50.txt"))
 warehouse = Warehouse.from_file(LAYOUT)
 
 app = FastAPI(title="RoboFlow", version="0.1.0",

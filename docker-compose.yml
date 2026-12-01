@@ -1,7 +1,43 @@
 # docker compose up --build   ->  API on http://localhost:8000/docs
-# Redis (live robot state) and PostgreSQL (task history) join in later stages; see the README roadmap.
+#   redis     task queues and live robot state (stage 2+)
+#   postgres  task history and results for benchmarks (stage 2+)
 services:
   api:
     build: .
     ports:
       - "8000:8000"
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql://roboflow:roboflow@postgres:5432/roboflow
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: roboflow
+      POSTGRES_PASSWORD: roboflow
+      POSTGRES_DB: roboflow
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U roboflow"]
+      interval: 2s
+      retries: 30
+
+volumes:
+  pgdata:
