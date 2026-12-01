@@ -6,6 +6,7 @@ The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/warehouse_50x5
 """
 import logging
 import os
+import threading
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -26,6 +27,7 @@ warehouse = Warehouse.from_file(LAYOUT)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql:///roboflow")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+REQUEUE_EVERY = float(os.getenv("ROBOFLOW_REQUEUE_EVERY", "5"))     # seconds between lease-expiry sweeps
 log = logging.getLogger("roboflow")
 
 
@@ -37,8 +39,31 @@ async def lifespan(app: FastAPI):
     app.state.queue = TaskQueue.from_url(REDIS_URL)
     with app.state.pool.connection() as con:          # PostgreSQL is the truth: make sure Redis agrees
         app.state.queue.rebuild(store.waiting_tasks(con))
+    stop = threading.Event()
+    sweeper = threading.Thread(target=requeue_loop, args=(app, stop), name="lease-sweeper", daemon=True)
+    sweeper.start()
     yield
+    stop.set()
+    sweeper.join(timeout=5)
     app.state.pool.close()
+
+
+def sweep_expired(app: FastAPI) -> list[int]:
+    """Requeue tasks whose robot stopped responding: Redis lease first, then the database record."""
+    ids = app.state.queue.requeue_expired()
+    if ids:
+        with app.state.pool.connection() as con:
+            store.return_to_queue(con, ids, "lease expired: robot stopped responding")
+        log.info("requeued %d task(s) from silent robots: %s", len(ids), ids)
+    return ids
+
+
+def requeue_loop(app: FastAPI, stop: threading.Event) -> None:
+    while not stop.wait(REQUEUE_EVERY):
+        try:
+            sweep_expired(app)
+        except Exception:                               # keep sweeping even if one round hits an outage
+            log.exception("lease sweep failed; retrying next round")
 
 
 app = FastAPI(title="RoboFlow", version="0.2.0", lifespan=lifespan,
@@ -76,7 +101,29 @@ class RobotReport(BaseModel):
 
 @app.get("/health")
 def health() -> dict:
+    """Liveness: the process is up."""
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready(request: Request, response: Response) -> dict:
+    """Readiness: PostgreSQL and Redis both answer. 503 (with the failing part named) otherwise."""
+    checks = {}
+    try:
+        with request.app.state.pool.connection(timeout=2) as con:
+            con.execute("SELECT 1")
+        checks["postgres"] = "ok"
+    except Exception as e:                              # report, don't crash: this endpoint is for probes
+        checks["postgres"] = f"down: {type(e).__name__}"
+    try:
+        request.app.state.queue.r.ping()
+        checks["redis"] = "ok"
+    except Exception as e:
+        checks["redis"] = f"down: {type(e).__name__}"
+    ok = all(v == "ok" for v in checks.values())
+    if not ok:
+        response.status_code = 503
+    return {"status": "ready" if ok else "not ready", **checks}
 
 
 @app.get("/warehouse")
@@ -192,10 +239,10 @@ def fail_task(task_id: int, report: RobotReport, con=Depends(get_con), queue=Dep
 
 
 @app.post("/maintenance/requeue-expired")
-def requeue_expired(con=Depends(get_con), queue=Depends(get_queue)) -> dict:
-    """Put tasks back whose robot stopped responding before its lease ran out (run every few seconds)."""
-    ids = queue.requeue_expired()
-    return {"requeued": store.return_to_queue(con, ids, "lease expired: robot stopped responding"), "task_ids": ids}
+def requeue_expired(request: Request) -> dict:
+    """Sweep now. The API also sweeps by itself every ROBOFLOW_REQUEUE_EVERY seconds (default 5)."""
+    ids = sweep_expired(request.app)
+    return {"requeued": len(ids), "task_ids": ids}
 
 
 @app.get("/queue")

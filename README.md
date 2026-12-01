@@ -57,8 +57,9 @@ every task's state and history.
 | `POST /robots/{id}/claim?lease_seconds=30` | A free robot gets the most urgent task (oldest first within a priority), leased to it; 204 if there's none |
 | `POST /tasks/{id}/complete` | The robot holding the task finished it |
 | `POST /tasks/{id}/fail` | The robot couldn't finish; the task is retried by the next free robot, up to 3 attempts in total |
-| `POST /maintenance/requeue-expired` | Tasks whose robot went silent past its lease go back to the front of their priority |
+| `POST /maintenance/requeue-expired` | Sweep now: tasks whose robot went silent past its lease go back to the front of their priority (the API also sweeps by itself every 5 s) |
 | `GET /queue` | Redis queue depth (ready, leased) and task counts by status |
+| `GET /health` · `GET /ready` | Liveness; readiness checks PostgreSQL and Redis and answers 503 naming whichever is down |
 
 How the queue stays correct:
 
@@ -69,6 +70,8 @@ How the queue stays correct:
   requeued; a robot that reports back after losing its lease is refused, so the task is never done twice.
 - **PostgreSQL is the source of truth.** A task is saved before it's queued. If Redis is down when a task arrives, or
   Redis loses its data, the queue is rebuilt from the database on startup.
+- **Recovery runs by itself.** A background sweeper requeues expired leases every few seconds, and keeps running
+  through a temporary outage.
 
 The database rejects impossible states on its own: a finished task must have a finish time, and an assigned task
 must name its robot. Every status change is written to `task_events`, the trail used later for throughput and
@@ -178,10 +181,11 @@ The heuristic points the search straight at the goal: 85× fewer cells explored 
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 43 tests (needs PostgreSQL and Redis running)
+make test      # 47 tests (needs PostgreSQL and Redis running)
 ```
 
-Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL.
+Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies
+the migrations on start and reports healthy once `/ready` sees both services.
 
 ```bash
 python scripts/benchmark_routes.py     # routing benchmark on the 50 x 50 warehouse

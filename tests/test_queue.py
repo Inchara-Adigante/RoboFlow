@@ -4,7 +4,6 @@ import threading
 import time
 
 import pytest
-import redis
 
 from roboflow.queue import TaskQueue
 

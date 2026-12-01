@@ -1,19 +1,10 @@
 """Robots and the queue end to end: claim, complete, fail and retry, silent robots, Redis wiped."""
 import time
 
-import psycopg
-import pytest
 import redis
 from fastapi.testclient import TestClient
 
 from conftest import REDIS_TEST
-
-
-@pytest.fixture(scope="module")
-def fresh(database):
-    with psycopg.connect(database) as con:
-        con.execute("TRUNCATE tasks RESTART IDENTITY CASCADE")
-    redis.Redis.from_url(REDIS_TEST).flushdb()
 
 
 def task(api, rack="B3", destination="P1", priority=3):
