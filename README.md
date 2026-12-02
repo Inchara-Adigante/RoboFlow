@@ -57,6 +57,11 @@ dead end gets no route yet. It simply waits and plans again on the next tick.
 
 ## Fleet simulation
 
+![10 robots sharing the aisles of the 50 x 50 warehouse](docs/images/fleet.gif)
+
+*10 robots on the 50 × 50 warehouse, a new task every 9 ticks (`python scripts/animate_fleet.py`). Hollow: driving
+empty; filled: carrying a bin. The collision check runs on every frame.*
+
 `roboflow/fleet.py` runs the whole fleet tick by tick. A task means: drive to the rack's pick face, pick (2 ticks),
 drive to the packing station, drop (2 ticks), head back to the charger.
 
@@ -286,6 +291,7 @@ the migrations on start and reports healthy once `/ready` sees both services.
 python scripts/benchmark_routes.py     # routing benchmark on the 50 x 50 warehouse
 python scripts/load_test.py            # 1,000 task requests from 100 concurrent clients, then 10 robots
 python scripts/benchmark_fleet.py      # fleet scaling, allocation, and 10 robots through the live backend
+pip install -r requirements-dev.txt && python scripts/animate_fleet.py   # regenerate docs/images/fleet.gif
 python scripts/make_layout.py          # regenerate the default layout
 ```
 
