@@ -1,0 +1,98 @@
+{
+  "scaling": [
+    {
+      "robots": 1,
+      "tasks_per_100_ticks": 1.11,
+      "mean_cycle_ticks": 90.0,
+      "mean_wait_for_robot": 8866.63,
+      "travel_efficiency": 1.0,
+      "step_asides": 0,
+      "speedup_vs_1_robot": 1.0
+    },
+    {
+      "robots": 2,
+      "tasks_per_100_ticks": 2.14,
+      "mean_cycle_ticks": 92.93,
+      "mean_wait_for_robot": 4573.87,
+      "travel_efficiency": 0.973,
+      "step_asides": 0,
+      "speedup_vs_1_robot": 1.93
+    },
+    {
+      "robots": 5,
+      "tasks_per_100_ticks": 4.84,
+      "mean_cycle_ticks": 102.13,
+      "mean_wait_for_robot": 1980.33,
+      "travel_efficiency": 0.876,
+      "step_asides": 0.67,
+      "speedup_vs_1_robot": 4.36
+    },
+    {
+      "robots": 10,
+      "tasks_per_100_ticks": 7.89,
+      "mean_cycle_ticks": 123.63,
+      "mean_wait_for_robot": 1151.3,
+      "travel_efficiency": 0.713,
+      "step_asides": 4,
+      "speedup_vs_1_robot": 7.11
+    }
+  ],
+  "allocation": [
+    {
+      "new_task_every_ticks": 24,
+      "allocation": "first_free",
+      "tasks_per_100_ticks": 4.12,
+      "mean_cycle_ticks": 101.7,
+      "mean_wait_for_robot": 0.0,
+      "travel_efficiency": 0.885,
+      "step_asides": 0.67
+    },
+    {
+      "new_task_every_ticks": 24,
+      "allocation": "nearest",
+      "tasks_per_100_ticks": 4.13,
+      "mean_cycle_ticks": 80.13,
+      "mean_wait_for_robot": 0.0,
+      "travel_efficiency": 0.868,
+      "step_asides": 0.67
+    },
+    {
+      "new_task_every_ticks": 16,
+      "allocation": "first_free",
+      "tasks_per_100_ticks": 6.14,
+      "mean_cycle_ticks": 104.6,
+      "mean_wait_for_robot": 0.03,
+      "travel_efficiency": 0.777,
+      "step_asides": 1
+    },
+    {
+      "new_task_every_ticks": 16,
+      "allocation": "nearest",
+      "tasks_per_100_ticks": 6.14,
+      "mean_cycle_ticks": 92.03,
+      "mean_wait_for_robot": 0.0,
+      "travel_efficiency": 0.74,
+      "step_asides": 1.33
+    }
+  ],
+  "live": {
+    "robots": 10,
+    "tasks": 200,
+    "simulated_ticks": 2451,
+    "wall_seconds": 1.95,
+    "tasks_per_second_wall": 102.5,
+    "api_calls": 632,
+    "tasks_per_100_ticks": 8.16,
+    "travel_efficiency": 0.725,
+    "queue_after": {
+      "redis": {
+        "ready": 0,
+        "leased": 0
+      },
+      "tasks": {
+        "completed": 200
+      }
+    },
+    "robot_recorded_correctly": true
+  }
+}
