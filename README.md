@@ -38,6 +38,22 @@ flowchart LR
 Built so far: the warehouse model, A\* routing and the route API. Redis, PostgreSQL and the scheduler are part of
 the Docker Compose setup and are wired in during stages 2–4.
 
+## Traffic control
+
+With many robots, a shortest path isn't enough: two robots must never be in the same cell at the same moment, or
+swap places head-on. `roboflow/traffic.py` plans in **space and time** (space-time A\* with a reservation table):
+
+- Each tick a robot moves to a neighbouring cell or waits. Before moving it plans a route through (cell, tick)
+  states and **books** every one of them; later robots plan around those bookings.
+- **Vertex conflicts** (same cell, same tick) and **swap conflicts** (exchanging cells head-on) are impossible by
+  construction; a robot that has arrived **parks**, and its cell is blocked for later ticks.
+- A robot only takes its goal at a tick after which nobody else has booked that cell, because it will stay there.
+- The heuristic is the exact distance on the empty floor (one breadth-first search per goal, cached), so the search
+  goes straight for the goal and only explores around other robots.
+
+Planning robots one after another (prioritized planning) is fast but not complete: a robot stuck behind another in a
+dead end gets no route yet. It simply waits and plans again on the next tick.
+
 ## Tasks
 
 A task is an inventory move: pick from a rack, deliver to a packing station. PostgreSQL is the source of truth for
@@ -201,7 +217,7 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 49 tests (needs PostgreSQL and Redis running)
+make test      # 63 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies
