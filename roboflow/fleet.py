@@ -1,0 +1,261 @@
+"""
+Multi-robot fleet simulation: dynamic task allocation and collision-free movement, tick by tick.
+
+A task is "bring the bin at rack B3 to packing station P1". A robot drives to the rack's pick face, picks
+(PICK_TICKS), drives to the station, drops (DROP_TICKS), then heads back to its charger, unless another task is
+waiting, in which case it can be given one on the way.
+
+Each tick:
+    1. allocate   waiting tasks, oldest first, each to a free robot (idle or heading home)
+                    nearest     the free robot closest to the pick face (exact floor distance)
+                    first_free  the robot that has been free the longest (baseline)
+    2. plan       robots that need a route plan one in space and time (roboflow.traffic); a robot that gets no
+                  route this tick stays where it is (its cell stays booked) and tries again next tick
+    3. move       every robot advances one step along its booked route
+    4. check      no two robots share a cell and no two swapped places; otherwise CollisionError (never expected)
+
+Deadlock: two robots can each wait for the other's cell (R6 is on packing station P1 and needs the pick face R4
+stands on; R4 needs P1). A robot whose plan keeps failing while it stands on a cell another robot is heading for
+steps aside to the nearest free holding cell, then resumes its trip. That breaks every such cycle.
+"""
+from collections import deque
+import random
+import time
+from dataclasses import dataclass, field
+
+from roboflow.grid import Cell, Warehouse
+from roboflow.traffic import DistanceCache, Reservations, plan
+
+PICK_TICKS = 2
+DROP_TICKS = 2
+
+
+class CollisionError(AssertionError):
+    pass
+
+
+@dataclass
+class Task:
+    task_id: int
+    rack: str
+    destination: str
+    pick: Cell
+    drop: Cell
+    created: int
+    robot: str | None = None
+    start: Cell | None = None           # where the robot was when it got the task
+    assigned: int | None = None
+    picked: int | None = None
+    done: int | None = None
+
+
+@dataclass
+class Robot:
+    robot_id: str
+    pos: Cell
+    home: Cell
+    phase: str = "idle"                 # idle, to_pick, picking, to_drop, dropping, returning
+    task: Task | None = None
+    route: list[Cell] = field(default_factory=list)
+    route_start: int = 0
+    target: Cell | None = None
+    needs_route: bool = False
+    busy_until: int = 0
+    retry_at: int = 0                   # after a failed plan, try again from this tick
+    failed_plans: int = 0
+    resume_target: Cell | None = None   # set while stepping aside: where to go afterwards
+    step_asides: int = 0
+    free_since: int = 0
+    moves: int = 0
+    waits: int = 0
+
+
+class Fleet:
+    def __init__(self, wh: Warehouse, robots: int = 10, allocation: str = "nearest"):
+        if robots > len(wh.chargers):
+            raise ValueError(f"{robots} robots but only {len(wh.chargers)} chargers")
+        if allocation not in ("nearest", "first_free"):
+            raise ValueError("allocation must be 'nearest' or 'first_free'")
+        self.wh, self.allocation = wh, allocation
+        self.res, self.dist = Reservations(), DistanceCache(wh)
+        self.t = 0
+        self.robots = [Robot(f"R{i + 1}", c, c) for i, c in enumerate(list(wh.chargers.values())[:robots])]
+        for r in self.robots:
+            self.res.park(r.robot_id, r.pos, 0)
+        self.pending: list[Task] = []
+        self.finished: list[Task] = []
+        self.plan_failures = 0
+        self.step_asides = 0
+        self.plan_ms: list[float] = []
+        self._next_id = 1
+
+    # ---------------------------------------------------------------- input
+    def submit(self, rack: str, destination: str) -> Task:
+        task = Task(self._next_id, rack, destination, self.wh.pick_face(rack), self.wh.packing[destination], self.t)
+        self._next_id += 1
+        self.pending.append(task)
+        return task
+
+    # ---------------------------------------------------------------- one tick
+    def step(self) -> None:
+        self._allocate()
+        self._plan()
+        before = {r.robot_id: r.pos for r in self.robots}
+        for r in self.robots:
+            self._advance(r)
+        self._check(before)
+        self.t += 1
+        for r in self.robots:
+            self._arrive(r)
+        if self.t % 50 == 0:
+            self.res.forget_before(self.t - 1)
+
+    def _free(self, r: Robot) -> bool:
+        return r.phase in ("idle", "returning")
+
+    def _allocate(self) -> None:
+        for task in list(self.pending):
+            free = [r for r in self.robots if self._free(r)]
+            if not free:
+                return
+            if self.allocation == "nearest":
+                to_pick = self.dist.to(task.pick)
+                robot = min(free, key=lambda r: (to_pick.get(r.pos, 10**9), r.robot_id))
+            else:
+                robot = min(free, key=lambda r: (r.free_since, r.robot_id))
+            self.pending.remove(task)
+            task.robot, task.assigned, task.start = robot.robot_id, self.t, robot.pos
+            robot.task, robot.phase = task, "to_pick"
+            self._go(robot, task.pick)
+
+    def _go(self, r: Robot, target: Cell) -> None:
+        # Stop here first: drop the rest of the old route and book only the current cell. If no new route is
+        # found this tick, the robot really is standing here, and every other robot knows it.
+        self.res.book(r.robot_id, [r.pos], self.t)
+        r.route, r.route_start = [r.pos], self.t
+        r.target, r.needs_route = target, True
+
+    def _plan(self) -> None:
+        # Robots carrying out a task plan before robots going home: they have priority on the floor.
+        order = sorted((r for r in self.robots if r.needs_route and r.retry_at <= self.t),
+                       key=lambda r: (r.phase == "returning", r.robot_id))
+        for r in order:
+            if r.pos == r.target:
+                r.needs_route, r.route = False, [r.pos]
+                r.route_start = self.t
+                self.res.book(r.robot_id, [r.pos], self.t)
+                continue
+            t0 = time.perf_counter()
+            path = plan(self.wh, self.res, self.dist, r.robot_id, r.pos, r.target, self.t)
+            self.plan_ms.append((time.perf_counter() - t0) * 1000)
+            if path is None:
+                # Stay put (its cell is booked) and back off: 1, 2, 3 ... up to 6 ticks between attempts.
+                self.plan_failures += 1
+                r.failed_plans += 1
+                r.retry_at = self.t + min(r.failed_plans, 6)
+                self.res.book(r.robot_id, [r.pos], self.t)
+                if r.failed_plans >= 2 and r.resume_target is None and self._in_the_way(r):
+                    self._step_aside(r)
+                continue
+            self.res.book(r.robot_id, path, self.t)
+            r.route, r.route_start, r.needs_route, r.failed_plans = path, self.t, False, 0
+
+    def _in_the_way(self, r: Robot) -> bool:
+        return any(o.target == r.pos and o.needs_route for o in self.robots if o is not r)
+
+    def _step_aside(self, r: Robot) -> None:
+        """Move to the nearest cell nobody is heading for, then resume (see the deadlock note above)."""
+        wanted = {o.target for o in self.robots if o.target is not None}
+        seen, queue, tried = {r.pos}, deque([r.pos]), 0
+        while queue and tried < 25:
+            cell = queue.popleft()
+            for nxt in self.wh.neighbors(cell):
+                if nxt in seen:
+                    continue
+                seen.add(nxt)
+                queue.append(nxt)
+                if nxt in wanted or nxt in self.res.parked:
+                    continue
+                tried += 1
+                path = plan(self.wh, self.res, self.dist, r.robot_id, r.pos, nxt, self.t)
+                if path:
+                    self.res.book(r.robot_id, path, self.t)
+                    r.resume_target, r.target = r.target, nxt
+                    r.route, r.route_start, r.needs_route = path, self.t, False
+                    r.step_asides += 1
+                    self.step_asides += 1
+                    return
+
+    def _advance(self, r: Robot) -> None:
+        i = self.t + 1 - r.route_start
+        if r.route and not r.needs_route and i < len(r.route):
+            nxt = r.route[i]
+            if nxt == r.pos:
+                r.waits += 1
+            else:
+                r.moves += 1
+            r.pos = nxt
+
+    def _check(self, before: dict[str, Cell]) -> None:
+        cells = [r.pos for r in self.robots]
+        if len(cells) != len(set(cells)):
+            raise CollisionError(f"two robots in one cell at tick {self.t + 1}")
+        after = {r.robot_id: r.pos for r in self.robots}
+        for a in self.robots:
+            for b in self.robots:
+                if a.robot_id < b.robot_id and after[a.robot_id] == before[b.robot_id] \
+                        and after[b.robot_id] == before[a.robot_id] and after[a.robot_id] != after[b.robot_id]:
+                    raise CollisionError(f"{a.robot_id} and {b.robot_id} swapped at tick {self.t + 1}")
+
+    def _arrive(self, r: Robot) -> None:
+        arrived = not r.needs_route and r.target is not None and r.pos == r.target \
+            and self.t >= r.route_start + len(r.route) - 1
+        if r.resume_target is not None:
+            if arrived:                                  # stepped aside: now continue the real trip
+                target, r.resume_target, r.failed_plans = r.resume_target, None, 0
+                self._go(r, target)
+            return
+        if r.phase == "to_pick" and arrived:
+            r.phase, r.busy_until = "picking", self.t + PICK_TICKS
+        elif r.phase == "picking" and self.t >= r.busy_until:
+            r.task.picked = self.t
+            r.phase = "to_drop"
+            self._go(r, r.task.drop)
+        elif r.phase == "to_drop" and arrived:
+            r.phase, r.busy_until = "dropping", self.t + DROP_TICKS
+        elif r.phase == "dropping" and self.t >= r.busy_until:
+            r.task.done = self.t
+            self.finished.append(r.task)
+            r.task, r.phase, r.free_since = None, "returning", self.t
+            self._go(r, r.home)
+        elif r.phase == "returning" and arrived:
+            r.phase = "idle"
+
+    # ---------------------------------------------------------------- running and results
+    def run_until_done(self, max_ticks: int = 100_000) -> None:
+        while self.pending or any(r.task for r in self.robots):
+            if self.t >= max_ticks:
+                raise TimeoutError(f"tasks still open after {max_ticks} ticks (gridlock?)")
+            self.step()
+
+    def stats(self) -> dict:
+        done = self.finished
+        n = max(len(done), 1)
+        ideal = sum(self.dist.between(t.start, t.pick) + self.dist.between(t.pick, t.drop) for t in done)
+        actual = sum((t.done - t.assigned) - PICK_TICKS - DROP_TICKS for t in done)
+        return {
+            "robots": len(self.robots), "allocation": self.allocation, "tasks": len(done), "ticks": self.t,
+            "tasks_per_100_ticks": round(100 * len(done) / max(self.t, 1), 2),
+            "mean_cycle_ticks": round(sum(t.done - t.assigned for t in done) / n, 1),
+            "mean_wait_for_robot": round(sum(t.assigned - t.created for t in done) / n, 1),
+            "travel_efficiency": round(ideal / max(actual, 1), 3),   # shortest possible travel / actual travel
+            "moves": sum(r.moves for r in self.robots), "waits": sum(r.waits for r in self.robots),
+            "plan_retries": self.plan_failures, "step_asides": self.step_asides,
+            "plan_ms_p95": round(sorted(self.plan_ms)[int(len(self.plan_ms) * 0.95)], 2) if self.plan_ms else 0.0,
+        }
+
+
+def random_tasks(wh: Warehouse, n: int, seed: int = 0) -> list[tuple[str, str]]:
+    rng = random.Random(seed)
+    racks, stations = sorted(wh.racks), sorted(wh.packing)
+    return [(rng.choice(racks), rng.choice(stations)) for _ in range(n)]
