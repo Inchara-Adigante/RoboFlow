@@ -72,9 +72,9 @@ def test_avoids_temporary_obstacles_and_extra_blocked_cells(wh):
 
 
 def test_named_places(wh):
-    r = route(wh, "C1", "P3")
-    assert_valid(wh, r, wh.chargers["C1"], wh.packing["P3"])
-    assert r.moves == bfs_moves(wh, wh.chargers["C1"], wh.packing["P3"])
+    r = route(wh, "CH1", "P3")
+    assert_valid(wh, r, wh.chargers["CH1"], wh.packing["P3"])
+    assert r.moves == bfs_moves(wh, wh.chargers["CH1"], wh.packing["P3"])
 
 
 def test_always_shortest_on_300_random_warehouses():
@@ -104,8 +104,8 @@ def test_turn_cost_prefers_straighter_routes():
 
 
 def test_heuristic_explores_far_fewer_cells_than_dijkstra(wh):
-    a = astar(wh, wh.chargers["C1"], wh.locate("R2"))
-    d = astar(wh, wh.chargers["C1"], wh.locate("R2"), heuristic=False)
+    a = astar(wh, wh.chargers["CH1"], wh.locate("R2"))
+    d = astar(wh, wh.chargers["CH1"], wh.locate("R2"), heuristic=False)
     assert a.moves == d.moves
     assert a.expanded < d.expanded
 

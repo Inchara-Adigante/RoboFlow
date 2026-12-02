@@ -87,5 +87,5 @@ def astar(wh: Warehouse, start: Cell, goal: Cell, avoid: set[Cell] | frozenset =
 
 
 def route(wh: Warehouse, origin: str, destination: str, turn_cost: float = 0.0) -> Route | None:
-    """Route between named places: racks (to their pick face), packing stations P1.. and chargers C1.."""
+    """Route between named places: racks (to their pick face), packing stations P1.. and chargers CH1.."""
     return astar(wh, wh.locate(origin), wh.locate(destination), avoid=set(), turn_cost=turn_cost)

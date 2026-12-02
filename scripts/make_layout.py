@@ -5,7 +5,7 @@ Generate layouts/warehouse_50x50.txt, the default RoboFlow warehouse (10 robots)
     rows 2-41     storage: 2-wide rack columns separated by 1-cell aisles, with cross-aisles every 7 rows
     rows 42-48    staging area with a few pillars
     row 49        packing stations P1-P6 along the bottom wall
-    column 49     charging docks C1-C10 (one per robot), down the right wall
+    column 49     charging docks CH1-CH10 (one per robot), down the right wall
 
 Usage: python scripts/make_layout.py
 """

@@ -52,3 +52,11 @@ def test_only_queued_tasks_can_be_cancelled(fresh, api, database):
 def test_database_rejects_inconsistent_states(database):
     with psycopg.connect(database) as con, pytest.raises(psycopg.errors.CheckViolation):
         con.execute("INSERT INTO tasks (rack, destination, estimated_moves, status) VALUES ('B3', 'P1', 5, 'assigned')")
+
+
+def test_task_estimate_uses_the_rack_not_a_charger_with_a_similar_name(fresh, api):
+    from roboflow.api import warehouse
+    from roboflow.pathfinding import astar
+    t = new_task(api, rack="C10", destination="P1").json()
+    expected = astar(warehouse, warehouse.pick_face("C10"), warehouse.packing["P1"]).moves
+    assert t["estimated_moves"] == expected
