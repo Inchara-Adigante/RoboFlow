@@ -13,9 +13,9 @@ a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 
 | Target | Status |
 |---|---|
-| **10 concurrent autonomous robots** across a **50 × 50 grid** | Grid ✅ (1,050 racks, 6 packing stations, 10 chargers) · robots: stage 3 |
+| **10 concurrent autonomous robots** across a **50 × 50 grid** | ✅ 10 robots, collision-free (checked every tick), deadlocks broken by stepping aside |
 | **A\* pathfinding and obstacle avoidance** | ✅ 0.15 ms per route on the 50 × 50 grid |
-| **Dynamic task allocation** (each task goes to the best free robot) | Stage 3 |
+| **Dynamic task allocation** (each task goes to the best free robot) | ✅ nearest free robot, including robots on their way home |
 | **100 concurrent task requests** through the REST API | ✅ ~405 requests/s, p95 265 ms, 0 errors, every task stored and queued once |
 | **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | ✅ Redis leased queue · PostgreSQL persistence · Docker Compose |
 | **Benchmarks:** response latency, task throughput, failure recovery | Routing ✅ · latency and throughput ✅ · failure recovery: stage 4 |
@@ -53,6 +53,26 @@ swap places head-on. `roboflow/traffic.py` plans in **space and time** (space-ti
 
 Planning robots one after another (prioritized planning) is fast but not complete: a robot stuck behind another in a
 dead end gets no route yet. It simply waits and plans again on the next tick.
+
+## Fleet simulation
+
+`roboflow/fleet.py` runs the whole fleet tick by tick. A task means: drive to the rack's pick face, pick (2 ticks),
+drive to the packing station, drop (2 ticks), head back to the charger.
+
+- **Dynamic allocation.** Waiting tasks, oldest first, go to a free robot (idle, or on its way home): the
+  **nearest** one by exact floor distance, or the one free the longest (`first_free`, the baseline).
+- **Collision check every tick.** If two robots ever shared a cell or swapped places, the simulation would stop
+  with `CollisionError`. In every run so far: none.
+- **Deadlock breaking.** Two robots can each wait for the other's cell, for example R6 on station P1 needing the
+  pick face where R4 stands, while R4 needs P1. A robot whose plan keeps failing while it stands where another robot
+  is heading **steps aside** to the nearest free cell, then continues. Before this, 2 of 3 configurations gridlocked;
+  after it, all 15 seeded runs (5, 10 and 10-first-free robots x 5 seeds, 200 tasks each) finish.
+- **Cheap retries.** If another robot is standing on the goal, planning fails immediately instead of searching, and
+  a robot that can't plan backs off 1-6 ticks. That took 200 tasks with 5 robots from 355 s to 0.5 s.
+
+The simulation also found a real bug: racks are named like spreadsheet cells, so rack C6 had the same name as charger
+C6, and a robot sent to rack C6 drove to the charger. Chargers are now CH1-CH10, and layouts with clashing names
+are rejected.
 
 ## Tasks
 
@@ -207,7 +227,7 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 | **0. Setup** | Project structure, API skeleton, Docker Compose (API, Redis, PostgreSQL), CI | ✅ Done |
 | **1. Warehouse + A\*** | 50 × 50 grid with racks, pick faces, packing and charging stations; A\* routing around obstacles | ✅ Done |
 | **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
-| **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the best free robot; time-reserved cells so robots never collide or deadlock | Next |
+| **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking | In progress: simulation ✅, driving the live backend and benchmarks next |
 | **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | Planned |
 | **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Planned |
 
@@ -217,7 +237,7 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 63 tests (needs PostgreSQL and Redis running)
+make test      # 75 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies

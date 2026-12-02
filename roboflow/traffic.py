@@ -119,7 +119,7 @@ class DistanceCache:
 
 
 def plan(wh: Warehouse, res: Reservations, dist: DistanceCache, robot: str, start: Cell, goal: Cell,
-         now: int, horizon: int = 400, max_expansions: int = 60_000) -> list[Cell] | None:
+         now: int, horizon: int | None = None, max_expansions: int | None = None) -> list[Cell] | None:
     """
     Space-time A*: the robot's position at ticks now, now+1, ... ending at `goal`, avoiding every other robot's
     bookings. Returns None if no such route exists within `horizon` ticks (the robot then waits and retries).
@@ -127,6 +127,12 @@ def plan(wh: Warehouse, res: Reservations, dist: DistanceCache, robot: str, star
     h = dist.to(goal)
     if start not in h:
         return None                                    # walled off on the empty floor: never reachable
+    park = res.parked.get(goal)
+    if park and park[0] != robot:
+        return None                                    # someone is standing on the goal: fail fast, retry later
+    # Budget scaled to the trip: enough room to wait for and detour around traffic, not to search forever.
+    horizon = horizon or 3 * h[start] + 60
+    max_expansions = max_expansions or 40 * (h[start] + 25)
     goal_ok_after = res.last_booking(goal, robot)
     tie = count()
     open_heap = [(h[start], 0, next(tie), start, now)]       # (f, -g: deeper first on ties, order, cell, tick)
