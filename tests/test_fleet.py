@@ -79,3 +79,16 @@ def test_bad_configuration():
         Fleet(WH, robots=11)                       # one charger per robot
     with pytest.raises(ValueError):
         Fleet(WH, allocation="random")
+
+
+def test_reassigning_a_robot_mid_route_never_strands_it_in_a_booked_cell():
+    # Regression: R2 was passing through (8, 14) on its way home when it got a task whose pick face was exactly that
+    # cell. "Stopping here" parked it inside a cell R1 had booked for a later tick -> collision at tick 4387.
+    # Robots now keep following their booked route until a new one is booked.
+    f = Fleet(WH, robots=10, allocation="nearest")
+    for i, (rack, station) in enumerate(random_tasks(WH, 300, seed=3)):
+        while f.t < i * 24:
+            f.step()
+        f.submit(rack, station)
+    f.run_until_done()
+    assert len(f.finished) == 300

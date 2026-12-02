@@ -9,8 +9,11 @@ Each tick:
     1. allocate   waiting tasks, oldest first, each to a free robot (idle or heading home)
                     nearest     the free robot closest to the pick face (exact floor distance)
                     first_free  the robot that has been free the longest (baseline)
-    2. plan       robots that need a route plan one in space and time (roboflow.traffic); a robot that gets no
-                  route this tick stays where it is (its cell stays booked) and tries again next tick
+                    external    robots get tasks from outside, e.g. claimed from the RoboFlow API (assign())
+    2. plan       robots that need a route plan one in space and time (roboflow.traffic). Until a new route is
+                  booked, a robot keeps following the route it already has (or stays parked where that route
+                  ended): its bookings always describe where it will really be, which is what everyone else
+                  planned around. A robot that gets no route tries again a few ticks later.
     3. move       every robot advances one step along its booked route
     4. check      no two robots share a cell and no two swapped places; otherwise CollisionError (never expected)
 
@@ -47,6 +50,7 @@ class Task:
     assigned: int | None = None
     picked: int | None = None
     done: int | None = None
+    ref: int | None = None              # id of the task in the backend, when it came from the API
 
 
 @dataclass
@@ -74,8 +78,8 @@ class Fleet:
     def __init__(self, wh: Warehouse, robots: int = 10, allocation: str = "nearest"):
         if robots > len(wh.chargers):
             raise ValueError(f"{robots} robots but only {len(wh.chargers)} chargers")
-        if allocation not in ("nearest", "first_free"):
-            raise ValueError("allocation must be 'nearest' or 'first_free'")
+        if allocation not in ("nearest", "first_free", "external"):
+            raise ValueError("allocation must be 'nearest', 'first_free' or 'external'")
         self.wh, self.allocation = wh, allocation
         self.res, self.dist = Reservations(), DistanceCache(wh)
         self.t = 0
@@ -96,6 +100,22 @@ class Fleet:
         self.pending.append(task)
         return task
 
+    def free_robots(self) -> list[Robot]:
+        return [r for r in self.robots if self._free(r)]
+
+    def assign(self, robot_id: str, rack: str, destination: str, ref: int | None = None) -> Task:
+        """Give a free robot a task chosen outside the simulation (allocation='external')."""
+        robot = next(r for r in self.robots if r.robot_id == robot_id)
+        if not self._free(robot):
+            raise ValueError(f"{robot_id} is busy")
+        task = Task(self._next_id, rack, destination, self.wh.pick_face(rack), self.wh.packing[destination], self.t,
+                    ref=ref)
+        self._next_id += 1
+        task.robot, task.assigned, task.start = robot.robot_id, self.t, robot.pos
+        robot.task, robot.phase = task, "to_pick"
+        self._go(robot, task.pick)
+        return task
+
     # ---------------------------------------------------------------- one tick
     def step(self) -> None:
         self._allocate()
@@ -114,6 +134,8 @@ class Fleet:
         return r.phase in ("idle", "returning")
 
     def _allocate(self) -> None:
+        if self.allocation == "external":
+            return
         for task in list(self.pending):
             free = [r for r in self.robots if self._free(r)]
             if not free:
@@ -129,22 +151,15 @@ class Fleet:
             self._go(robot, task.pick)
 
     def _go(self, r: Robot, target: Cell) -> None:
-        # Stop here first: drop the rest of the old route and book only the current cell. If no new route is
-        # found this tick, the robot really is standing here, and every other robot knows it.
-        self.res.book(r.robot_id, [r.pos], self.t)
-        r.route, r.route_start = [r.pos], self.t
-        r.target, r.needs_route = target, True
+        # Don't stop or re-book here: other robots planned around this robot's current route (it may be passing
+        # through a cell someone else booked for later). It keeps following that route until a new one is booked.
+        r.target, r.needs_route, r.retry_at, r.failed_plans = target, True, self.t, 0
 
     def _plan(self) -> None:
         # Robots carrying out a task plan before robots going home: they have priority on the floor.
         order = sorted((r for r in self.robots if r.needs_route and r.retry_at <= self.t),
                        key=lambda r: (r.phase == "returning", r.robot_id))
         for r in order:
-            if r.pos == r.target:
-                r.needs_route, r.route = False, [r.pos]
-                r.route_start = self.t
-                self.res.book(r.robot_id, [r.pos], self.t)
-                continue
             t0 = time.perf_counter()
             path = plan(self.wh, self.res, self.dist, r.robot_id, r.pos, r.target, self.t)
             self.plan_ms.append((time.perf_counter() - t0) * 1000)
@@ -153,7 +168,6 @@ class Fleet:
                 self.plan_failures += 1
                 r.failed_plans += 1
                 r.retry_at = self.t + min(r.failed_plans, 6)
-                self.res.book(r.robot_id, [r.pos], self.t)
                 if r.failed_plans >= 2 and r.resume_target is None and self._in_the_way(r):
                     self._step_aside(r)
                 continue
@@ -188,7 +202,7 @@ class Fleet:
 
     def _advance(self, r: Robot) -> None:
         i = self.t + 1 - r.route_start
-        if r.route and not r.needs_route and i < len(r.route):
+        if r.route and i < len(r.route):                # the booked route, even while waiting for a new one
             nxt = r.route[i]
             if nxt == r.pos:
                 r.waits += 1

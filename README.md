@@ -6,8 +6,9 @@
 avoid racks, obstacles and each other, and carry inventory between storage racks and packing stations, coordinated by
 a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 
-> **Status: in progress.** The 50 × 50 warehouse, A\* routing and the task backend (REST API, Redis queue,
-> PostgreSQL) are built, tested and benchmarked; the multi-robot simulation is next (see the [roadmap](#roadmap)).
+> **Status: in progress.** The 50 × 50 warehouse, A\* routing, the task backend (REST API, Redis queue, PostgreSQL)
+> and a 10-robot fleet with dynamic allocation and collision-free traffic are built, tested and benchmarked. Failure
+> recovery is next (see the [roadmap](#roadmap)).
 
 ## Targets
 
@@ -70,9 +71,47 @@ drive to the packing station, drop (2 ticks), head back to the charger.
 - **Cheap retries.** If another robot is standing on the goal, planning fails immediately instead of searching, and
   a robot that can't plan backs off 1-6 ticks. That took 200 tasks with 5 robots from 355 s to 0.5 s.
 
-The simulation also found a real bug: racks are named like spreadsheet cells, so rack C6 had the same name as charger
-C6, and a robot sent to rack C6 drove to the charger. Chargers are now CH1-CH10, and layouts with clashing names
-are rejected.
+The simulation also found two real bugs:
+
+- **Name clash.** Racks are named like spreadsheet cells, so rack C6 had the same name as charger C6, and a robot
+  sent to rack C6 drove to the charger. Chargers are now CH1-CH10, and layouts with clashing names are rejected.
+- **A collision**, caught by the every-tick check. R2 was passing through (8, 14) on its way home when it was given a
+  task whose pick face was exactly that cell; it stopped there, inside a cell R1 had booked for a later tick. Rule
+  since then: a robot keeps following its booked route until a new route is booked, so its bookings always describe
+  where it will really be. A 40-run stress test (5 and 10 robots, both allocation strategies, batch and streaming
+  arrivals) finishes with 0 collisions and 0 gridlocks.
+
+### Fleet benchmarks
+
+`python scripts/benchmark_fleet.py` (raw numbers in [docs/fleet_benchmark.json](docs/fleet_benchmark.json)):
+
+**Scaling**: 200 tasks queued at once, mean of 3 seeds.
+
+| Robots | Tasks / 100 ticks | vs. 1 robot | Mean task time (ticks) | Travel efficiency |
+|---:|---:|---:|---:|---:|
+| 1 | 1.11 | 1.0× | 90.0 | 1.00 |
+| 2 | 2.14 | 1.9× | 92.9 | 0.97 |
+| 5 | 4.84 | 4.4× | 102.1 | 0.88 |
+| 10 | 7.89 | **7.1×** | 123.6 | 0.71 |
+
+Travel efficiency is the shortest possible route divided by the route actually driven. With 10 robots, robots spend
+more time yielding and queueing at the 6 packing stations, which is why 10 robots are 7.1×, not 10×, one robot.
+
+**Allocation**: 10 robots, tasks arriving over time, mean of 3 seeds.
+
+| New task every | Allocation | Mean task time (ticks) | Tasks / 100 ticks |
+|---:|---|---:|---:|
+| 24 ticks | longest-free robot | 101.7 | 4.12 |
+| 24 ticks | **nearest free robot** | **80.1 (−21%)** | 4.13 |
+| 16 ticks | longest-free robot | 104.6 | 6.14 |
+| 16 ticks | **nearest free robot** | **92.0 (−12%)** | 6.14 |
+
+Throughput is set by how fast tasks arrive; the nearest-robot rule makes each task finish sooner. Its advantage
+shrinks under heavier load, when fewer robots are free to choose from.
+
+**Live**: 10 simulated robots, 200 tasks through the real backend (tasks created with `POST /tasks`, claimed from the
+Redis queue with `POST /robots/{id}/claim`, reported with `POST /tasks/{id}/complete`): all 200 completed in
+PostgreSQL, each recorded against the robot that did it, queue empty afterwards. 1.95 s wall time, 632 API calls.
 
 ## Tasks
 
@@ -227,8 +266,8 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 | **0. Setup** | Project structure, API skeleton, Docker Compose (API, Redis, PostgreSQL), CI | ✅ Done |
 | **1. Warehouse + A\*** | 50 × 50 grid with racks, pick faces, packing and charging stations; A\* routing around obstacles | ✅ Done |
 | **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
-| **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking | In progress: simulation ✅, driving the live backend and benchmarks next |
-| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | Planned |
+| **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking; fleet driven through the live backend; scaling and allocation benchmarks | ✅ Done |
+| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | Next |
 | **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Planned |
 
 ## Run it
@@ -237,7 +276,7 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 75 tests (needs PostgreSQL and Redis running)
+make test      # 76 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies
@@ -246,6 +285,7 @@ the migrations on start and reports healthy once `/ready` sees both services.
 ```bash
 python scripts/benchmark_routes.py     # routing benchmark on the 50 x 50 warehouse
 python scripts/load_test.py            # 1,000 task requests from 100 concurrent clients, then 10 robots
+python scripts/benchmark_fleet.py      # fleet scaling, allocation, and 10 robots through the live backend
 python scripts/make_layout.py          # regenerate the default layout
 ```
 
