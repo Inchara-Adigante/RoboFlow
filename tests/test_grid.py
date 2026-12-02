@@ -17,7 +17,7 @@ def test_sample_layout_is_parsed(wh):
     assert (wh.height, wh.width) == (10, 20)
     assert len(wh.racks) == 48                       # 6 blocks of 2x2, in 2 bands
     assert wh.packing == {"P1": (9, 9), "P2": (9, 14), "P3": (9, 19)}
-    assert wh.chargers == {"C1": (9, 0), "C2": (9, 3)}
+    assert wh.chargers == {"CH1": (9, 0), "CH2": (9, 3)}
 
 
 def test_racks_are_named_like_spreadsheet_cells(wh):
@@ -28,7 +28,7 @@ def test_racks_are_named_like_spreadsheet_cells(wh):
 def test_robots_pick_from_the_aisle_next_to_a_rack(wh):
     assert sorted(wh.pick_faces("B2")) == [(0, 1), (1, 0)]
     assert wh.locate("b2") == (0, 1)                 # names are case-insensitive
-    assert wh.locate("P2") == (9, 14) and wh.locate("C1") == (9, 0)
+    assert wh.locate("P2") == (9, 14) and wh.locate("CH1") == (9, 0)
     with pytest.raises(KeyError):
         wh.locate("Z99")
 
@@ -61,6 +61,7 @@ def test_render_draws_paths_and_obstacles(wh):
     ("..Q\n..P", "unknown cell type"),
     ("...\n...", "at least one packing station"),
     ("P..\nXXX\nX#X", "can never be picked"),
+    ("P..............P\n...............#", "clash with station or charger names"),   # rack P2 vs station P2
 ])
 def test_invalid_layouts_are_rejected(layout, message):
     with pytest.raises(LayoutError, match=message):
@@ -76,3 +77,11 @@ def test_default_50x50_layout_matches_its_generator():
     wh = Warehouse.from_file(mod.OUT)
     assert wh.rows == mod.build()
     assert (wh.height, wh.width, len(wh.racks), len(wh.packing), len(wh.chargers)) == (50, 50, 1050, 6, 10)
+
+
+def test_rack_names_never_resolve_to_a_charger():
+    wh = Warehouse.from_file(Path(__file__).resolve().parents[1] / "layouts" / "warehouse_50x50.txt")
+    assert "C10" in wh.racks and "CH10" in wh.chargers
+    assert wh.locate("C10") == wh.pick_face("C10") != wh.chargers["CH10"]
+    r, c = wh.racks["C10"]
+    assert abs(wh.pick_face("C10")[0] - r) + abs(wh.pick_face("C10")[1] - c) == 1      # right next to the rack

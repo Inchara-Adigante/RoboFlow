@@ -113,7 +113,7 @@ A smaller demo layout ([layouts/small.txt](layouts/small.txt), 10 × 20) is used
 .##.##.##.##.##.##..      #  storage rack (named like spreadsheet cells: B2, C3, ...)
 .##.##.##.##.##.##..      X  wall or pillar
 ....................      P  packing station (P1, P2, ...)
-.##.##.##.##.##.##..      C  charging dock (C1, C2, ...)
+.##.##.##.##.##.##..      C  charging dock (CH1, CH2, ...)
 .##.##.##.##.##.##..
 ....................
 .......X......X.....
@@ -128,10 +128,10 @@ ragged rows, unknown cells, no packing station, or racks nobody can reach are re
 ## Routing with A\*
 
 `POST /routes` plans the cheapest route between two places (a rack, a packing station or a charger) around racks,
-walls and temporary obstacles. Example on the demo layout, charger C1 to rack R2 (26 moves, 1 turn):
+walls and temporary obstacles. Example on the demo layout, charger CH1 to rack R2 (26 moves, 1 turn):
 
 ```
-*****************G..      S  start (charger C1)
+*****************G..      S  start (charger CH1)
 *##.##.##.##.##.##..      G  goal (the aisle cell in front of rack R2)
 *##.##.##.##.##.##..      *  route
 *...................

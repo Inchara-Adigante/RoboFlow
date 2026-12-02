@@ -5,7 +5,7 @@ Layouts are plain text, one character per cell (see layouts/small.txt):
 
     .  floor          #  storage rack      X  wall or pillar
     P  packing station (P1, P2, ... in reading order)
-    C  charging dock   (C1, C2, ...)
+    C  charging dock   (CH1, CH2, ...)
 
 Cells are (row, col) tuples with (0, 0) at the top left. Robots move one cell at a time up, down, left or right.
 Racks and walls are never passable. Racks are named like spreadsheet cells (column letter + row number, "B2"),
@@ -62,9 +62,14 @@ class Warehouse:
                 elif ch == PACKING:
                     self.packing[f"P{len(self.packing) + 1}"] = (r, c)
                 elif ch == CHARGER:
-                    self.chargers[f"C{len(self.chargers) + 1}"] = (r, c)
+                    self.chargers[f"CH{len(self.chargers) + 1}"] = (r, c)
         if not self.packing:
             raise LayoutError("a warehouse needs at least one packing station (P)")
+        # A rack in column P or CH could get the same name as a station or charger ("P2", "CH3"); names must be
+        # unambiguous, or "go to P2" could send a robot to the wrong place.
+        clash = sorted(set(self.racks) & (set(self.packing) | set(self.chargers)))
+        if clash:
+            raise LayoutError(f"rack names clash with station or charger names: {clash}")
         unreachable = [rid for rid in self.racks if not self.pick_faces(rid)]
         if unreachable:
             raise LayoutError(f"racks with no free cell next to them can never be picked: {unreachable[:5]}")
@@ -104,6 +109,13 @@ class Warehouse:
     def pick_faces(self, rack_id: str) -> list[Cell]:
         r, c = self.racks[rack_id]
         return [(r + dr, c + dc) for dr, dc in STEPS if self.is_free((r + dr, c + dc))]
+
+    def pick_face(self, rack_id: str) -> Cell:
+        """The aisle cell a robot drives to in order to pick from this rack."""
+        faces = self.pick_faces(rack_id.upper())
+        if not faces:
+            raise LayoutError(f"rack {rack_id} is blocked on every side")
+        return faces[0]
 
     def locate(self, name: str) -> Cell:
         """Where a robot goes for a named place: a station or charger cell, or the first pick face of a rack."""

@@ -18,10 +18,10 @@ def test_default_warehouse_is_50_by_50_for_10_robots():
 
 
 def test_route_endpoint():
-    r = client.post("/routes", json={"origin": "c1", "destination": "b3", "turn_cost": 1}).json()
-    assert (r["origin"], r["destination"], r["moves"], r["turns"]) == ("C1", "B3", 49, 1)
+    r = client.post("/routes", json={"origin": "ch1", "destination": "b3", "turn_cost": 1}).json()
+    assert (r["origin"], r["destination"], r["moves"], r["turns"]) == ("CH1", "B3", 49, 1)
     assert r["path"][0] == [2, 49] and r["picture"][2].endswith("S")
-    assert client.post("/routes", json={"origin": "C1", "destination": "Z99"}).status_code == 404
-    boxed_in = client.post("/routes", json={"origin": "C1", "destination": "P1",
+    assert client.post("/routes", json={"origin": "CH1", "destination": "Z99"}).status_code == 404
+    boxed_in = client.post("/routes", json={"origin": "CH1", "destination": "P1",
                                             "avoid": [[1, 49], [2, 48], [3, 49]]})   # all three exits taken
     assert boxed_in.status_code == 409

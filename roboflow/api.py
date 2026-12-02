@@ -81,7 +81,7 @@ def get_queue(request: Request) -> TaskQueue:
 
 
 class RouteRequest(BaseModel):
-    origin: str = Field(examples=["C1"], description="Rack (e.g. B2), packing station (P1..) or charger (C1..)")
+    origin: str = Field(examples=["CH1"], description="Rack (e.g. B2), packing station (P1..) or charger (CH1..)")
     destination: str = Field(examples=["P3"])
     avoid: list[tuple[int, int]] = Field(default_factory=list, description="Extra cells to keep out of, [row, col]")
     turn_cost: float = Field(0.0, ge=0, le=10, description="Extra cost per turn; > 0 prefers straighter routes")
@@ -158,7 +158,7 @@ def create_task(req: NewTask, response: Response, pool=Depends(get_pool), queue=
         raise HTTPException(404, f"no rack called {req.rack!r}")
     if dest not in warehouse.packing:
         raise HTTPException(404, f"no packing station called {req.destination!r}")
-    r = astar(warehouse, warehouse.locate(rack), warehouse.packing[dest])
+    r = astar(warehouse, warehouse.pick_face(rack), warehouse.packing[dest])
     if r is None:
         raise HTTPException(409, f"rack {rack} can't reach {dest} right now")
     with pool.connection() as con:                     # held only for the insert
