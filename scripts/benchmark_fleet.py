@@ -3,13 +3,20 @@ Fleet benchmarks on the 50 x 50 warehouse. Writes docs/fleet_benchmark.json.
 
     1. scaling      200 tasks queued at once, 1 / 2 / 5 / 10 robots (mean of 3 seeds)
     2. allocation   tasks arriving over time, nearest free robot vs. longest-free robot (mean of 3 seeds)
-    3. live         10 simulated robots doing 200 tasks through the real backend: tasks created with POST /tasks,
+    3. recovery     10 robots, 200 tasks, under breakdowns, blocked aisles, battery faults and all three at once
+                    (mean of 3 seeds): time until another robot takes a handed-back task, tasks lost, tasks done twice
+    4. live         10 simulated robots doing 200 tasks through the real backend: tasks created with POST /tasks,
                     claimed from the Redis queue with POST /robots/{id}/claim, reported with POST /tasks/{id}/complete
+    5. live recovery  the same with robots breaking down: half report it (POST /tasks/{id}/fail), half go silent and
+                    their 2 s lease (renewed by heartbeats while working) runs out. Measures the wall time until
+                    another robot claims the task, then checks PostgreSQL: every task completed exactly once.
 
-Usage: python scripts/benchmark_fleet.py [--skip-live]
+Usage: python scripts/benchmark_fleet.py [--skip-live] [--only scaling,allocation,recovery,live,live_recovery]
 """
 import argparse
 import json
+import os
+import random
 import statistics
 import sys
 import time
@@ -20,7 +27,8 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-from roboflow.fleet import Fleet, random_tasks  # noqa: E402
+from roboflow.chaos import Chaos  # noqa: E402
+from roboflow.fleet import Battery, Fleet, random_tasks  # noqa: E402
 from roboflow.grid import Warehouse  # noqa: E402
 
 WH = Warehouse.from_file(ROOT / "layouts" / "warehouse_50x50.txt")
@@ -65,6 +73,45 @@ def allocation() -> list[dict]:
                 runs.append(f.stats())
             rows.append({"new_task_every_ticks": every, "allocation": strategy, **mean_stats(runs)})
             print(f"alloc    every {every:>2} {strategy:<10}: {rows[-1]}", flush=True)
+    return rows
+
+
+RECOVERY_SCENARIOS = [
+    ("no failures", {}, False),
+    ("breakdowns", {"breakdown_every": 60}, False),
+    ("blocked aisles", {"block_every": 40}, False),
+    ("battery, no faults", {}, True),
+    ("battery faults", {"battery_fault_every": 80}, True),
+    ("all three at once", {"breakdown_every": 80, "battery_fault_every": 120, "block_every": 60}, True),
+]
+
+
+def recovery(n_tasks: int = 200) -> list[dict]:
+    """Failures on average every N ticks; breakdowns repaired after 150 ticks, boxes cleared after 120."""
+    rows = []
+    for name, rates, battery in RECOVERY_SCENARIOS:
+        runs, recov, lost, twice = [], [], 0, 0
+        for seed in SEEDS:
+            f = Fleet(WH, robots=10, battery=Battery() if battery else None)
+            for rack, station in random_tasks(WH, n_tasks, seed=seed):
+                f.submit(rack, station)
+            Chaos(f, seed=seed, **rates).run_until_done()        # raises on a collision or a lost/doubled task
+            runs.append(f.stats())
+            recov += f.recovery_ticks
+            ids = [t.task_id for t in f.finished]
+            lost += n_tasks - len(set(ids))
+            twice += len(ids) - len(set(ids))
+        rows.append({
+            "scenario": name, "failures_injected_every_ticks": rates, "battery": battery,
+            "failures": round(statistics.mean(r["failures"] for r in runs), 1),
+            "tasks_retried": round(statistics.mean(r["tasks_retried"] for r in runs), 1),
+            "tasks_per_100_ticks": round(statistics.mean(r["tasks_per_100_ticks"] for r in runs), 2),
+            "recovery_ticks_median": statistics.median(recov) if recov else None,
+            "recovery_ticks_p95": sorted(recov)[int(len(recov) * 0.95)] if recov else None,
+            "recovery_ticks_max": max(recov, default=None),
+            "tasks_lost": lost, "tasks_done_twice": twice,
+        })
+        print(f"recovery {name:<20}: {rows[-1]}", flush=True)
     return rows
 
 
@@ -114,14 +161,121 @@ def live(n_tasks: int = 200, robots: int = 10) -> dict:
         proc.wait(timeout=10)
 
 
+def live_recovery(n_tasks: int = 200, robots: int = 10, tick_seconds: float = 0.01, lease: float = 2.0,
+                  beat_every: int = 25, fail_every: int = 120) -> dict:
+    """
+    One tick = `tick_seconds` of wall time, so leases and the sweeper run on real time. Working robots send a
+    heartbeat every `beat_every` ticks. On average every `fail_every` ticks a working robot breaks down (repaired
+    300 ticks later): every other one reports it, the rest go silent. A silent robot that comes back after repair
+    tries to carry on with its old task; the API must refuse.
+    """
+    import load_test
+    import psycopg
+    os.environ["ROBOFLOW_REQUEUE_EVERY"] = "0.25"
+    proc, url = load_test.start_server(workers=1)
+    rng = random.Random(11)
+    recoveries: dict[str, list[float]] = {"reported": [], "silent": []}
+    handed_back: dict[int, tuple[float, str]] = {}      # task id -> (wall time, how)
+    stale: dict[str, int] = {}                          # silent robot -> the task it still thinks it has
+    counts = {"breakdowns": 0, "late_heartbeats_refused": 0, "late_heartbeats_accepted": 0,
+              "heartbeats_refused_to_healthy_robots": 0, "completions_refused": 0, "given_up": 0}
+    try:
+        with httpx.Client(base_url=url, timeout=30) as c:
+            for i, (rack, station) in enumerate(random_tasks(WH, n_tasks, seed=8)):
+                c.post("/tasks", json={"rack": rack, "destination": station, "priority": i % 5 + 1}).raise_for_status()
+            f = Fleet(WH, robots=robots, allocation="external")
+            next_ask = {r.robot_id: 0 for r in f.robots}
+            closed, t0 = 0, time.perf_counter()
+            while closed < n_tasks:
+                tick_start = time.perf_counter()
+                working = [r for r in f.robots if r.task]
+                if working and rng.random() < 1 / fail_every:
+                    r = rng.choice(working)
+                    ref, how = r.task.ref, ("reported", "silent")[counts["breakdowns"] % 2]
+                    counts["breakdowns"] += 1
+                    f.break_down(r.robot_id, repair_ticks=300)
+                    f.returned.clear()
+                    handed_back[ref] = (time.perf_counter(), how)
+                    if how == "reported":
+                        after = c.post(f"/tasks/{ref}/fail", json={"robot_id": r.robot_id, "reason": "breakdown"})
+                        if after.json()["status"] == "failed":           # third failed attempt: given up for good
+                            counts["given_up"] += 1
+                            closed += 1
+                            handed_back.pop(ref)
+                    else:
+                        stale[r.robot_id] = ref
+                for rid, ref in list(stale.items()):                    # repaired: tries to resume its old task
+                    if f._robot(rid).phase != "broken":
+                        beat = c.post(f"/tasks/{ref}/heartbeat", json={"robot_id": rid, "lease_seconds": lease})
+                        counts["late_heartbeats_refused" if beat.status_code == 409 else "late_heartbeats_accepted"] += 1
+                        del stale[rid]
+                for r in f.free_robots():
+                    if r.task is None and f.t >= next_ask[r.robot_id]:
+                        res = c.post(f"/robots/{r.robot_id}/claim", params={"lease_seconds": lease})
+                        if res.status_code == 204:
+                            next_ask[r.robot_id] = f.t + 20
+                            continue
+                        task = res.json()
+                        if task["task_id"] in handed_back:
+                            at, how = handed_back.pop(task["task_id"])
+                            recoveries[how].append(time.perf_counter() - at)
+                        f.assign(r.robot_id, task["rack"], task["destination"], ref=task["task_id"])
+                if f.t % beat_every == 0:
+                    for r in f.robots:
+                        if r.task:
+                            beat = c.post(f"/tasks/{r.task.ref}/heartbeat",
+                                          json={"robot_id": r.robot_id, "lease_seconds": lease})
+                            counts["heartbeats_refused_to_healthy_robots"] += beat.status_code == 409
+                done_before = len(f.finished)
+                f.step()
+                for task in f.finished[done_before:]:
+                    res = c.post(f"/tasks/{task.ref}/complete", json={"robot_id": task.robot})
+                    counts["completions_refused"] += res.status_code == 409
+                    closed += 1
+                if f.t > 60_000:
+                    raise TimeoutError("live recovery run did not finish")
+                time.sleep(max(0.0, tick_seconds - (time.perf_counter() - tick_start)))
+            wall = time.perf_counter() - t0
+        with psycopg.connect(os.getenv("DATABASE_URL_BENCH", "postgresql:///roboflow_bench")) as con:
+            by_status = dict(con.execute("SELECT status::text, count(*) FROM tasks GROUP BY 1").fetchall())
+            completions = [n for (n,) in con.execute(
+                "SELECT count(*) FILTER (WHERE status = 'completed') FROM task_events GROUP BY task_id")]
+            retried = con.execute("SELECT count(*) FROM tasks WHERE attempts > 1").fetchone()[0]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+    def summary(xs):
+        return {"n": len(xs), "median_s": round(statistics.median(xs), 2) if xs else None,
+                "max_s": round(max(xs), 2) if xs else None}
+    out = {"robots": robots, "tasks": n_tasks, "tick_seconds": tick_seconds, "lease_seconds": lease,
+           "heartbeat_every_ticks": beat_every, "sweep_every_seconds": 0.25, "wall_seconds": round(wall, 1),
+           **counts, "recovery_after_reported_failure": summary(recoveries["reported"]),
+           "recovery_after_silent_robot": summary(recoveries["silent"]),
+           "tasks_by_status": by_status, "tasks_retried": retried,
+           "tasks_lost": n_tasks - by_status.get("completed", 0) - by_status.get("failed", 0),
+           "tasks_completed_twice": sum(1 for n in completions if n > 1)}
+    print(f"live recovery {out}", flush=True)
+    return out
+
+
+PARTS = {"scaling": scaling, "allocation": allocation, "recovery": recovery, "live": live,
+         "live_recovery": live_recovery}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--skip-live", action="store_true", help="only the simulation benchmarks (no PostgreSQL/Redis)")
+    ap.add_argument("--only", help="comma-separated parts to run; the others keep their numbers in the JSON")
     args = ap.parse_args()
-    results = {"scaling": scaling(), "allocation": allocation()}
-    if not args.skip_live:
-        results["live"] = live()
-    (ROOT / "docs" / "fleet_benchmark.json").write_text(json.dumps(results, indent=2) + "\n")
+    parts = args.only.split(",") if args.only else list(PARTS)
+    if args.skip_live:
+        parts = [p for p in parts if not p.startswith("live")]
+    out_file = ROOT / "docs" / "fleet_benchmark.json"
+    results = json.loads(out_file.read_text()) if args.only and out_file.exists() else {}
+    for part in parts:
+        results[part] = PARTS[part]()
+    out_file.write_text(json.dumps(results, indent=2) + "\n")
     print("wrote docs/fleet_benchmark.json")
 
 

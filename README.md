@@ -6,9 +6,9 @@
 avoid racks, obstacles and each other, and carry inventory between storage racks and packing stations, coordinated by
 a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 
-> **Status: in progress.** The 50 × 50 warehouse, A\* routing, the task backend (REST API, Redis queue, PostgreSQL)
-> and a 10-robot fleet with dynamic allocation and collision-free traffic are built, tested and benchmarked. Failure
-> recovery is next (see the [roadmap](#roadmap)).
+> **Status: in progress.** The 50 × 50 warehouse, A\* routing, the task backend (REST API, Redis queue, PostgreSQL),
+> a 10-robot fleet with dynamic allocation and collision-free traffic, and failure recovery (breakdowns, low battery,
+> blocked aisles) are built, tested and benchmarked. Monitoring is next (see the [roadmap](#roadmap)).
 
 ## Targets
 
@@ -19,7 +19,8 @@ a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 | **Dynamic task allocation** (each task goes to the best free robot) | ✅ nearest free robot, including robots on their way home |
 | **100 concurrent task requests** through the REST API | ✅ ~405 requests/s, p95 265 ms, 0 errors, every task stored and queued once |
 | **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | ✅ Redis leased queue · PostgreSQL persistence · Docker Compose |
-| **Benchmarks:** response latency, task throughput, failure recovery | Routing ✅ · latency and throughput ✅ · failure recovery: stage 4 |
+| **Failure recovery** (breakdowns, low battery, blocked aisles) | ✅ every task finished exactly once; a failed robot's task is picked up again in 0.11 s (reported) or 2.2 s (robot went silent) |
+| **Benchmarks:** response latency, task throughput, failure recovery | ✅ Routing · latency and throughput · fleet scaling · failure recovery |
 
 ## Architecture
 
@@ -36,8 +37,8 @@ flowchart LR
     G["50 × 50 warehouse<br/>racks · aisles · stations"] --- R
 ```
 
-Built so far: the warehouse model, A\* routing and the route API. Redis, PostgreSQL and the scheduler are part of
-the Docker Compose setup and are wired in during stages 2–4.
+All of it runs in Docker Compose (API, Redis, PostgreSQL). The robots are simulated (`roboflow/fleet.py`), either
+allocated inside the simulation or driven through the REST API like real robots would be.
 
 ## Traffic control
 
@@ -116,7 +117,65 @@ shrinks under heavier load, when fewer robots are free to choose from.
 
 **Live**: 10 simulated robots, 200 tasks through the real backend (tasks created with `POST /tasks`, claimed from the
 Redis queue with `POST /robots/{id}/claim`, reported with `POST /tasks/{id}/complete`): all 200 completed in
-PostgreSQL, each recorded against the robot that did it, queue empty afterwards. 1.95 s wall time, 632 API calls.
+PostgreSQL, each recorded against the robot that did it, queue empty afterwards. 1.76 s wall time, 632 API calls.
+
+## Failure recovery
+
+Robots break down, run low on battery, and find aisles blocked. None of it may lose a task or get one done twice.
+
+| Failure | What happens |
+|---|---|
+| **Breakdown** | The robot stops where it stands and is an obstacle until repaired, then heads home and is back in service. Its task goes to the front of the queue and the nearest free robot takes it, starting again from the rack. |
+| **Low battery** (optional `Battery`) | Every move uses charge; the robot's own charger refills it. A robot only takes a task it can finish *and* still get home from, and charges back up to half before working again. A sudden battery fault that leaves too little to finish makes it hand the task back and head home; an empty battery strands it, which counts as a breakdown. |
+| **Blocked aisle** | A dropped box closes a floor cell. Every robot re-plans around it; a robot heading for a pick face that got blocked switches to the rack's other face, and a task whose rack is cut off waits until the box is cleared. |
+| **Robot goes silent** (live backend) | Working robots renew a short lease with heartbeats (`POST /tasks/{id}/heartbeat`). A silent robot's lease runs out, the sweeper requeues the task and another robot claims it. When the silent robot comes back, its heartbeat is refused, so it can't carry on with a task someone else now has. |
+
+After a breakdown or a new obstacle, every robot re-plans from where it stands, because others' booked routes may
+run through the cell that just closed. Next to the every-tick collision check, the simulation now also checks the
+task books every tick: no task held by two robots, finished twice, or missing (`TaskAccountingError`). It has never
+fired. `roboflow/chaos.py` injects failures at random from a seed, so every failure run can be replayed exactly.
+
+**Simulated** (`python scripts/benchmark_fleet.py --only recovery`): 10 robots, 200 tasks queued at once, mean of 3
+seeds. Breakdowns are repaired after 150 ticks, boxes cleared after 120. Recovery time is the time from a task being
+handed back to another robot taking it.
+
+| Scenario | Failures per run | Tasks retried | Tasks / 100 ticks | Recovery (ticks): median / p95 | Lost | Done twice |
+|---|---:|---:|---:|---:|---:|---:|
+| No failures | 0 | 0 | 7.89 | – | 0 | 0 |
+| Breakdowns, one every ~60 ticks | 56 | 42 | 5.82 | 10.5 / 150 | 0 | 0 |
+| A box dropped every ~40 ticks | 0.3 | 0.3 | 7.64 | 124 / 124 | 0 | 0 |
+| Battery, no faults | 0 | 0 | 5.36 | – | 0 | 0 |
+| Battery faults, one every ~80 ticks | 82 | 39 | 4.77 | 9 / 62 | 0 | 0 |
+| All three at once | 121 | 63 | 3.95 | 12 / 150 | 0 | 0 |
+
+Reading the numbers:
+
+- **Most handed-back tasks are taken again within ~10 ticks**, about a tenth of a task. They go to the front of the
+  queue, so the next robot to free up takes them.
+- **The slow cases are a robot that broke down on the task's own pick face.** 690 of the 1,050 racks have only one
+  pick face, so the task waits until the broken robot is repaired and moved (the p95 of 150 ticks is the repair time).
+- **Dropped boxes rarely cost a task**: robots detour, at 3% lower throughput. In 1 of 3 runs a box landed on a
+  rack's only pick face, and that task waited for the box to be cleared.
+- **Charging itself is the biggest cost** (7.89 → 5.36 tasks per 100 ticks), not the faults on top of it.
+
+**Live** (`python scripts/benchmark_fleet.py --only live_recovery`): 10 simulated robots doing 200 tasks through the
+real API, one tick = 10 ms. Working robots send a heartbeat every 25 ticks on a 2 s lease; the sweeper runs every
+0.25 s. About every 120 ticks a working robot breaks down: every other one reports it (`POST /tasks/{id}/fail`),
+the rest go silent.
+
+| Result | |
+|---|---|
+| Breakdowns | 15 (8 reported, 7 silent) |
+| Task claimed again after a **reported** failure | median **0.11 s**, max 0.42 s |
+| Task claimed again after a robot **went silent** | median **2.17 s**, max 2.45 s (the 2 s lease, then the next sweep) |
+| Silent robots that came back after repair and tried to resume their old task | 7 of 7 refused |
+| Tasks in PostgreSQL afterwards | **200 of 200 completed, 0 lost, 0 completed twice**; 11 needed a second robot |
+
+**What the live recovery run found.** Its first attempt never finished: one task was "queued" in PostgreSQL but in
+neither Redis queue, so no robot could ever claim it. The sweeper put an expired task back into Redis *before*
+marking it queued in the database. A robot claiming in that gap found the database still saying "assigned to the
+silent robot", treated the task as not claimable, and dropped it from Redis. Now the database is updated first and
+the task only becomes claimable afterwards; a regression test claims in the middle of a sweep.
 
 ## Tasks
 
@@ -135,6 +194,7 @@ every task's state and history.
 | Endpoint | What it does |
 |---|---|
 | `POST /robots/{id}/claim?lease_seconds=30` | A free robot gets the most urgent task (oldest first within a priority), leased to it; 204 if there's none |
+| `POST /tasks/{id}/heartbeat` | The robot holding the task renews its lease while working; 409 once the lease is gone (the task may be with another robot) |
 | `POST /tasks/{id}/complete` | The robot holding the task finished it |
 | `POST /tasks/{id}/fail` | The robot couldn't finish; the task is retried by the next free robot, up to 3 attempts in total |
 | `POST /maintenance/requeue-expired` | Sweep now: tasks whose robot went silent past its lease go back to the front of their priority (the API also sweeps by itself every 5 s) |
@@ -146,12 +206,14 @@ How the queue stays correct:
 - **One robot per task.** Claiming is a single Lua script in Redis (take the best ready task, move it to the leased
   set), so concurrent claims can't hand out the same task. Tested with 50 robots claiming 200 tasks at once: every task
   exactly once.
-- **No lost work.** A claimed task is leased, not removed. If the robot crashes, the lease expires and the task is
-  requeued; a robot that reports back after losing its lease is refused, so the task is never done twice.
+- **No lost work.** A claimed task is leased, not removed. A working robot renews its lease with heartbeats, so the
+  lease can be short. If the robot crashes, the lease expires and the task is requeued; a robot that reports back
+  after losing its lease is refused, so the task is never done twice.
 - **PostgreSQL is the source of truth.** A task is saved before it's queued. If Redis is down when a task arrives, or
   Redis loses its data, the queue is rebuilt from the database on startup.
 - **Recovery runs by itself.** A background sweeper requeues expired leases every few seconds, and keeps running
-  through a temporary outage.
+  through a temporary outage. It marks a task queued in PostgreSQL before making it claimable in Redis (see
+  [what the live recovery run found](#failure-recovery)).
 
 The database rejects impossible states on its own: a finished task must have a finish time, and an assigned task
 must name its robot. Every status change is written to `task_events`, the trail used later for throughput and
@@ -261,8 +323,8 @@ connection only around its own database calls (`with pool.connection()`), and re
 tests now fire 100 concurrent requests on every CI run: 100 different tasks, and 100 retries of the same request
 (one task created, 99 get it back).
 
-Still planned: **failure-recovery benchmarks** (time until a failed robot's task is picked up again, tasks lost:
-target 0) with the simulated robots of stages 3–4, and routing efficiency under traffic.
+Failure-recovery benchmarks are under [Failure recovery](#failure-recovery). Still planned: routing efficiency
+under traffic.
 
 ## Roadmap
 
@@ -272,8 +334,8 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 | **1. Warehouse + A\*** | 50 × 50 grid with racks, pick faces, packing and charging stations; A\* routing around obstacles | ✅ Done |
 | **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
 | **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking; fleet driven through the live backend; scaling and allocation benchmarks | ✅ Done |
-| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | Next |
-| **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Planned |
+| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice (checked every tick); lease heartbeats; recovery benchmarks, simulated and through the live backend | ✅ Done |
+| **5. Benchmarks + monitoring** | Routing-under-traffic benchmarks, live metrics | Next |
 
 ## Run it
 
@@ -281,7 +343,7 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 76 tests (needs PostgreSQL and Redis running)
+make test      # 97 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies
@@ -290,7 +352,7 @@ the migrations on start and reports healthy once `/ready` sees both services.
 ```bash
 python scripts/benchmark_routes.py     # routing benchmark on the 50 x 50 warehouse
 python scripts/load_test.py            # 1,000 task requests from 100 concurrent clients, then 10 robots
-python scripts/benchmark_fleet.py      # fleet scaling, allocation, and 10 robots through the live backend
+python scripts/benchmark_fleet.py      # fleet scaling, allocation, failure recovery, and 10 robots through the live backend
 pip install -r requirements-dev.txt && python scripts/animate_fleet.py   # regenerate docs/images/fleet.gif
 python scripts/make_layout.py          # regenerate the default layout
 ```
