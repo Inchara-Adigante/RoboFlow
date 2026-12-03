@@ -7,8 +7,9 @@ Redis task queue with leases (the pattern behind SQS visibility timeouts).
     roboflow:priority    hash task id -> priority (so a requeued task returns to the front of its own priority)
 
 claim() moves the best ready task to `leased` in one Lua script, so two robots can never claim the same task.
-A robot that finishes calls ack(); one that disappears simply lets its lease run out, and requeue_expired() puts
-the task back at the front of its priority. PostgreSQL stays the source of truth: if Redis is wiped, rebuild()
+A working robot renews its lease with renew() (a heartbeat), so leases can be short. A robot that finishes calls
+ack(); one that disappears stops renewing, its lease runs out, and requeue_expired() puts the task back at the
+front of its priority. An expired lease can't be renewed: the task may already be with another robot. PostgreSQL stays the source of truth: if Redis is wiped, rebuild()
 re-queues every task the database says is still waiting.
 """
 import time
@@ -27,15 +28,30 @@ redis.call('HSET', KEYS[3], ids[1], ARGV[2])
 return ids[1]
 """
 
-REQUEUE_EXPIRED = """
-local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-for _, id in ipairs(ids) do
-    local prio = tonumber(redis.call('HGET', KEYS[4], id) or '5')
-    redis.call('ZREM', KEYS[1], id)
-    redis.call('HDEL', KEYS[3], id)
-    redis.call('ZADD', KEYS[2], 'NX', prio * tonumber(ARGV[2]), id)
+RENEW = """
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end
+local deadline = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not deadline or tonumber(deadline) < tonumber(ARGV[4]) then return 0 end
+redis.call('ZADD', KEYS[1], 'XX', ARGV[3], ARGV[1])
+return 1
+"""
+
+# Requeue the given ids whose lease has run out (ARGV[1] = now, ARGV[2] = priority weight, ARGV[3..] = ids).
+# A lease that expired can't be renewed, so "still expired" means nobody has finished or reclaimed it since.
+REQUEUE = """
+local moved = {}
+for i = 3, #ARGV do
+    local id = ARGV[i]
+    local deadline = redis.call('ZSCORE', KEYS[1], id)
+    if deadline and tonumber(deadline) <= tonumber(ARGV[1]) then
+        local prio = tonumber(redis.call('HGET', KEYS[4], id) or '5')
+        redis.call('ZREM', KEYS[1], id)
+        redis.call('HDEL', KEYS[3], id)
+        redis.call('ZADD', KEYS[2], 'NX', prio * tonumber(ARGV[2]), id)
+        table.insert(moved, id)
+    end
 end
-return ids
+return moved
 """
 
 
@@ -47,7 +63,8 @@ class TaskQueue:
     def __init__(self, client: redis.Redis):
         self.r = client
         self._claim = client.register_script(CLAIM)
-        self._requeue = client.register_script(REQUEUE_EXPIRED)
+        self._requeue = client.register_script(REQUEUE)
+        self._renew = client.register_script(RENEW)
 
     @classmethod
     def from_url(cls, url: str) -> "TaskQueue":
@@ -62,6 +79,11 @@ class TaskQueue:
     def claim(self, robot_id: str, lease_seconds: float = 30) -> int | None:
         task_id = self._claim(keys=[READY, LEASED, OWNER], args=[time.time() + lease_seconds, robot_id])
         return int(task_id) if task_id else None
+
+    def renew(self, task_id: int, robot_id: str, lease_seconds: float = 30) -> bool:
+        """Heartbeat: extend the robot's lease. False if it no longer holds the task or the lease already ran out."""
+        now = time.time()
+        return bool(self._renew(keys=[LEASED, OWNER], args=[str(task_id), robot_id, now + lease_seconds, now]))
 
     def owner(self, task_id: int) -> str | None:
         return self.r.hget(OWNER, str(task_id))
@@ -79,10 +101,22 @@ class TaskQueue:
             p.zadd(READY, {str(task_id): score(priority, 0)}, nx=True)       # 0 = front of its priority
             p.execute()
 
+    def expired(self, now: float | None = None) -> list[int]:
+        """Leased tasks whose robot went silent past the deadline (read only)."""
+        return [int(i) for i in self.r.zrangebyscore(LEASED, "-inf", now or time.time())]
+
+    def requeue(self, task_ids: list[int], now: float | None = None) -> list[int]:
+        """Put these expired tasks back at the front of their priority (ids no longer leased or expired are skipped)."""
+        if not task_ids:
+            return []
+        ids = self._requeue(keys=[LEASED, READY, OWNER, PRIO],
+                            args=[now or time.time(), PRIORITY_WEIGHT, *map(str, task_ids)])
+        return [int(i) for i in ids]
+
     def requeue_expired(self, now: float | None = None) -> list[int]:
         """Tasks whose robot went silent past the lease go back to the front of the queue."""
-        ids = self._requeue(keys=[LEASED, READY, OWNER, PRIO], args=[now or time.time(), PRIORITY_WEIGHT])
-        return [int(i) for i in ids]
+        now = now or time.time()
+        return self.requeue(self.expired(now), now)
 
     def rebuild(self, waiting: list[tuple[int, int, int]]) -> int:
         """Re-queue (task_id, priority, created_ms) rows from the database; already-queued ids are left alone."""

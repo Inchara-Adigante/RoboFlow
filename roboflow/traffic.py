@@ -96,18 +96,24 @@ class Reservations:
 
 
 class DistanceCache:
-    """Exact distances to a goal on the empty floor (breadth-first search), used as the A* heuristic."""
+    """
+    Exact distances to a goal on the empty floor (breadth-first search), used as the A* heuristic.
+
+    Reflects the floor as it was when the cache was made: after blocking or unblocking a cell, make a new one.
+    """
 
     def __init__(self, wh: Warehouse):
         self.wh = wh
         self._maps: dict[Cell, dict[Cell, int]] = {}
+        self._adj = {c: list(wh.neighbors(c)) for c in wh.free_cells()}    # one pass, then plain lookups
 
     def to(self, goal: Cell) -> dict[Cell, int]:
         if goal not in self._maps:
             dist, queue = {goal: 0}, deque([goal])
+            adj = self._adj
             while queue:
                 cell = queue.popleft()
-                for nxt in self.wh.neighbors(cell):
+                for nxt in adj[cell] if cell in adj else self.wh.neighbors(cell):
                     if nxt not in dist:
                         dist[nxt] = dist[cell] + 1
                         queue.append(nxt)

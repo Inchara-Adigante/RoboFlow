@@ -79,8 +79,8 @@
     "robots": 10,
     "tasks": 200,
     "simulated_ticks": 2451,
-    "wall_seconds": 1.95,
-    "tasks_per_second_wall": 102.5,
+    "wall_seconds": 1.76,
+    "tasks_per_second_wall": 113.7,
     "api_calls": 632,
     "tasks_per_100_ticks": 8.16,
     "travel_efficiency": 0.725,
@@ -94,5 +94,126 @@
       }
     },
     "robot_recorded_correctly": true
+  },
+  "recovery": [
+    {
+      "scenario": "no failures",
+      "failures_injected_every_ticks": {},
+      "battery": false,
+      "failures": 0,
+      "tasks_retried": 0,
+      "tasks_per_100_ticks": 7.89,
+      "recovery_ticks_median": null,
+      "recovery_ticks_p95": null,
+      "recovery_ticks_max": null,
+      "tasks_lost": 0,
+      "tasks_done_twice": 0
+    },
+    {
+      "scenario": "breakdowns",
+      "failures_injected_every_ticks": {
+        "breakdown_every": 60
+      },
+      "battery": false,
+      "failures": 56,
+      "tasks_retried": 42,
+      "tasks_per_100_ticks": 5.82,
+      "recovery_ticks_median": 10.5,
+      "recovery_ticks_p95": 150,
+      "recovery_ticks_max": 167,
+      "tasks_lost": 0,
+      "tasks_done_twice": 0
+    },
+    {
+      "scenario": "blocked aisles",
+      "failures_injected_every_ticks": {
+        "block_every": 40
+      },
+      "battery": false,
+      "failures": 0.3,
+      "tasks_retried": 0.3,
+      "tasks_per_100_ticks": 7.64,
+      "recovery_ticks_median": 124,
+      "recovery_ticks_p95": 124,
+      "recovery_ticks_max": 124,
+      "tasks_lost": 0,
+      "tasks_done_twice": 0
+    },
+    {
+      "scenario": "battery, no faults",
+      "failures_injected_every_ticks": {},
+      "battery": true,
+      "failures": 0,
+      "tasks_retried": 0,
+      "tasks_per_100_ticks": 5.36,
+      "recovery_ticks_median": null,
+      "recovery_ticks_p95": null,
+      "recovery_ticks_max": null,
+      "tasks_lost": 0,
+      "tasks_done_twice": 0
+    },
+    {
+      "scenario": "battery faults",
+      "failures_injected_every_ticks": {
+        "battery_fault_every": 80
+      },
+      "battery": true,
+      "failures": 82.3,
+      "tasks_retried": 39.3,
+      "tasks_per_100_ticks": 4.77,
+      "recovery_ticks_median": 9,
+      "recovery_ticks_p95": 62,
+      "recovery_ticks_max": 139,
+      "tasks_lost": 0,
+      "tasks_done_twice": 0
+    },
+    {
+      "scenario": "all three at once",
+      "failures_injected_every_ticks": {
+        "breakdown_every": 80,
+        "battery_fault_every": 120,
+        "block_every": 60
+      },
+      "battery": true,
+      "failures": 121,
+      "tasks_retried": 63,
+      "tasks_per_100_ticks": 3.95,
+      "recovery_ticks_median": 12,
+      "recovery_ticks_p95": 150,
+      "recovery_ticks_max": 176,
+      "tasks_lost": 0,
+      "tasks_done_twice": 0
+    }
+  ],
+  "live_recovery": {
+    "robots": 10,
+    "tasks": 200,
+    "tick_seconds": 0.01,
+    "lease_seconds": 2.0,
+    "heartbeat_every_ticks": 25,
+    "sweep_every_seconds": 0.25,
+    "wall_seconds": 30.3,
+    "breakdowns": 15,
+    "late_heartbeats_refused": 7,
+    "late_heartbeats_accepted": 0,
+    "heartbeats_refused_to_healthy_robots": 0,
+    "completions_refused": 0,
+    "given_up": 0,
+    "recovery_after_reported_failure": {
+      "n": 8,
+      "median_s": 0.11,
+      "max_s": 0.42
+    },
+    "recovery_after_silent_robot": {
+      "n": 7,
+      "median_s": 2.17,
+      "max_s": 2.45
+    },
+    "tasks_by_status": {
+      "completed": 200
+    },
+    "tasks_retried": 11,
+    "tasks_lost": 0,
+    "tasks_completed_twice": 0
   }
 }

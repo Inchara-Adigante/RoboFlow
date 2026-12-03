@@ -7,6 +7,7 @@ The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/warehouse_50x5
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -48,12 +49,22 @@ async def lifespan(app: FastAPI):
 
 
 def sweep_expired(app: FastAPI) -> list[int]:
-    """Requeue tasks whose robot stopped responding: Redis lease first, then the database record."""
-    ids = app.state.queue.requeue_expired()
-    if ids:
-        with app.state.pool.connection() as con:
-            store.return_to_queue(con, ids, "lease expired: robot stopped responding")
-        log.info("requeued %d task(s) from silent robots: %s", len(ids), ids)
+    """
+    Requeue tasks whose robot stopped responding: the database record first, then the Redis queue.
+
+    In that order, a task is only claimable once PostgreSQL says it's queued. The other way round, a robot could
+    claim it in between, find the database still saying "assigned", and drop it from Redis: queued in the
+    database but in no queue, never handed out again (found by the live recovery benchmark).
+    """
+    queue = app.state.queue
+    now = time.time()
+    ids = queue.expired(now)
+    if not ids:
+        return []
+    with app.state.pool.connection() as con:
+        store.return_to_queue(con, ids, "lease expired: robot stopped responding")
+    ids = queue.requeue(ids, now)
+    log.info("requeued %d task(s) from silent robots: %s", len(ids), ids)
     return ids
 
 
@@ -65,7 +76,7 @@ def requeue_loop(app: FastAPI, stop: threading.Event) -> None:
             log.exception("lease sweep failed; retrying next round")
 
 
-app = FastAPI(title="RoboFlow", version="0.2.0", lifespan=lifespan,
+app = FastAPI(title="RoboFlow", version="0.3.0", lifespan=lifespan,
               description="Intelligent warehouse robot simulator: routing, scheduling and recovery.")
 
 
@@ -93,6 +104,11 @@ class NewTask(BaseModel):
     priority: int = Field(3, ge=1, le=5, description="1 = most urgent, 5 = least")
     request_id: str | None = Field(None, min_length=8, max_length=100,
                                    description="Send the same id when retrying, so the task is created once")
+
+
+class Heartbeat(BaseModel):
+    robot_id: str = Field(min_length=1, max_length=20, examples=["R1"])
+    lease_seconds: float = Field(30, gt=0, le=600, description="New lease, counted from now")
 
 
 class RobotReport(BaseModel):
@@ -214,6 +230,14 @@ def claim_task(robot_id: str, lease_seconds: float = Query(30, gt=0, le=600), po
                 return task
             queue.ack(task_id)            # cancelled in the meantime: drop it and try the next one
         return Response(status_code=204)
+
+
+@app.post("/tasks/{task_id}/heartbeat")
+def heartbeat(task_id: int, beat: Heartbeat, queue=Depends(get_queue)) -> dict:
+    """A working robot renews its lease. 409 if the lease is gone: the task may be with another robot, so stop."""
+    if not queue.renew(task_id, beat.robot_id, beat.lease_seconds):
+        raise HTTPException(409, f"{beat.robot_id} no longer holds task {task_id}")
+    return {"task_id": task_id, "robot_id": beat.robot_id, "lease_seconds": beat.lease_seconds}
 
 
 @app.post("/tasks/{task_id}/complete")
