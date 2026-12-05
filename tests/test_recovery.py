@@ -66,3 +66,52 @@ def test_cells_that_cannot_be_blocked():
         f.block(f.robots[0].pos)
     with pytest.raises(LayoutError):
         f.block(next(iter(WH.packing.values())))
+
+
+# ---------------------------------------------------------------- breakdowns
+def test_a_broken_robots_task_is_finished_by_another_robot():
+    f = busy_fleet(tasks=30)
+    while not any(r.phase == "to_drop" for r in f.robots):        # wait until someone carries a bin
+        f.step()
+    victim = next(r for r in f.robots if r.phase == "to_drop")
+    spot = victim.pos
+    task = f.break_down(victim.robot_id, repair_ticks=80)
+    assert task is f.pending[0] and task.attempts == 1 and "carrying the bin" in task.history[0]
+    for _ in range(79):
+        f.step()
+        assert victim.pos == spot and victim.phase == "broken"             # stays put until repaired
+        assert all(r.pos != spot for r in f.robots if r is not victim)    # everyone else goes around
+    f.run_until_done()
+    assert done_once(f, 30)
+    assert task.robot != victim.robot_id and task.done is not None
+    assert victim.phase in ("idle", "returning") or victim.task is not None   # back in service
+
+
+def test_random_breakdowns_never_lose_or_repeat_a_task():
+    f = busy_fleet(tasks=120, seed=5, breakdown_rate=0.004, repair_ticks=40)
+    f.run_until_done(max_ticks=40_000)
+    s = f.stats()
+    assert done_once(f, 120)
+    assert s["breakdowns"] >= 10 and s["tasks_retried"] >= 10
+    assert all(t.attempts == len(t.history) for t in f.finished)
+
+
+def test_breakdowns_are_reproducible():
+    a = busy_fleet(tasks=40, breakdown_rate=0.005, seed=2)
+    b = busy_fleet(tasks=40, breakdown_rate=0.005, seed=2)
+    a.run_until_done()
+    b.run_until_done()
+    timing = {"plan_ms_p95"}                                       # wall-clock, the only thing allowed to differ
+    assert a.breakdowns and a.breakdowns == b.breakdowns
+    assert {k: v for k, v in a.stats().items() if k not in timing} == {k: v for k, v in b.stats().items() if k not in timing}
+
+
+def test_external_allocation_hands_the_task_back():
+    f = Fleet(WH, robots=3, allocation="external")
+    f.assign("R1", "B3", "P1", ref=42)
+    f.step()
+    task = f.break_down("R1")
+    assert f.released == [task] and task.ref == 42 and not f.pending
+    with pytest.raises(ValueError, match="already broken"):
+        f.break_down("R1")
+    assert "R1" not in [r.robot_id for r in f.free_robots()]

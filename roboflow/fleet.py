@@ -21,7 +21,13 @@ Deadlock: two robots can each wait for the other's cell (R6 is on packing statio
 stands on; R4 needs P1). A robot whose plan keeps failing while it stands on a cell another robot is heading for
 steps aside to the nearest free holding cell, then resumes its trip. That breaks every such cycle.
 
-Changes to the floor (an aisle blocked or cleared): every robot's future bookings are dropped and each robot is
+Breakdowns: a robot that breaks down stops where it is and stays there until it is repaired (repair_ticks); it
+is an obstacle meanwhile. Its task goes back to the front of the queue (a technician returns a bin it was carrying
+to the rack) and the next free robot does it from the start, so no task is lost or done twice. With allocation
+'external' the task is handed back to the caller instead (Fleet.released), e.g. to report POST /tasks/{id}/fail.
+breakdown_rate injects random breakdowns: each tick, each working robot breaks down with that probability.
+
+Changes to the floor (an aisle blocked or cleared, a robot breaking down): every robot's future bookings are dropped and each robot is
 parked where it stands; then robots re-plan one by one around the robots still parked. Until a robot gets a new
 route it stays where it is, which everyone else planned around, so the bookings stay consistent at every tick.
 """
@@ -56,6 +62,8 @@ class Task:
     picked: int | None = None
     done: int | None = None
     ref: int | None = None              # id of the task in the backend, when it came from the API
+    attempts: int = 0                   # robots that broke down while doing it
+    history: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -63,7 +71,7 @@ class Robot:
     robot_id: str
     pos: Cell
     home: Cell
-    phase: str = "idle"                 # idle, to_pick, picking, to_drop, dropping, returning
+    phase: str = "idle"                 # idle, to_pick, picking, to_drop, dropping, returning, broken
     task: Task | None = None
     route: list[Cell] = field(default_factory=list)
     route_start: int = 0
@@ -75,12 +83,14 @@ class Robot:
     resume_target: Cell | None = None   # set while stepping aside: where to go afterwards
     step_asides: int = 0
     free_since: int = 0
+    breakdowns: int = 0
     moves: int = 0
     waits: int = 0
 
 
 class Fleet:
-    def __init__(self, wh: Warehouse, robots: int = 10, allocation: str = "nearest"):
+    def __init__(self, wh: Warehouse, robots: int = 10, allocation: str = "nearest", breakdown_rate: float = 0.0,
+                 repair_ticks: int = 60, seed: int = 0):
         if robots > len(wh.chargers):
             raise ValueError(f"{robots} robots but only {len(wh.chargers)} chargers")
         if allocation not in ("nearest", "first_free", "external"):
@@ -99,6 +109,10 @@ class Fleet:
         self.step_asides = 0
         self.plan_ms: list[float] = []
         self.replans = 0
+        self.breakdown_rate, self.repair_ticks = breakdown_rate, repair_ticks
+        self.rng = random.Random(seed)
+        self.breakdowns: list[tuple[int, str, str]] = []            # (tick, robot, reason)
+        self.released: list[Task] = []                              # tasks given back (allocation 'external')
         self._next_id = 1
 
     # ---------------------------------------------------------------- input
@@ -150,6 +164,35 @@ class Fleet:
         self.wh.unblock(cell)
         self._replan_all()                              # shorter routes may be possible again
 
+    # ---------------------------------------------------------------- breakdowns
+    def break_down(self, robot_id: str, repair_ticks: int | None = None, reason: str = "breakdown") -> Task | None:
+        """The robot stops where it is until repaired; its task goes back to the queue. Returns that task."""
+        r = next(x for x in self.robots if x.robot_id == robot_id)
+        if r.phase == "broken":
+            raise ValueError(f"{robot_id} is already broken")
+        task = r.task
+        if task:
+            task.attempts += 1
+            task.history.append(f"tick {self.t}: {robot_id} {reason}" + (" (carrying the bin)" if task.picked else ""))
+            task.robot = task.assigned = task.start = task.picked = None
+            if self.allocation == "external":
+                self.released.append(task)
+            else:
+                self.pending.insert(0, task)            # front of the queue: it has waited long enough
+        r.task, r.phase, r.target, r.resume_target, r.needs_route = None, "broken", None, None, False
+        r.busy_until = self.t + (self.repair_ticks if repair_ticks is None else repair_ticks)
+        r.breakdowns += 1
+        self.breakdowns.append((self.t, robot_id, reason))
+        self._replan_all()                              # everyone whose route crossed its cell goes around
+        return task
+
+    def _random_breakdowns(self) -> None:
+        if not self.breakdown_rate:
+            return
+        for r in self.robots:
+            if r.phase != "broken" and r.task and self.rng.random() < self.breakdown_rate:
+                self.break_down(r.robot_id)
+
     def _replan_all(self) -> None:
         """Drop every future booking, park everyone where they stand, and let robots re-plan in priority order."""
         self.dist = DistanceCache(self.wh)              # distances changed with the floor
@@ -164,6 +207,7 @@ class Fleet:
 
     # ---------------------------------------------------------------- one tick
     def step(self) -> None:
+        self._random_breakdowns()
         self._allocate()
         self._plan()
         before = {r.robot_id: r.pos for r in self.robots}
@@ -270,6 +314,11 @@ class Fleet:
     def _arrive(self, r: Robot) -> None:
         arrived = not r.needs_route and r.target is not None and r.pos == r.target \
             and self.t >= r.route_start + len(r.route) - 1
+        if r.phase == "broken":
+            if self.t >= r.busy_until:                   # repaired: back to the dock, free for new work
+                r.phase, r.free_since = "returning", self.t
+                self._go(r, r.home)
+            return
         if r.resume_target is not None:
             if arrived:                                  # stepped aside: now continue the real trip
                 target, r.resume_target, r.failed_plans = r.resume_target, None, 0
@@ -311,6 +360,7 @@ class Fleet:
             "travel_efficiency": round(ideal / max(actual, 1), 3),   # shortest possible travel / actual travel
             "moves": sum(r.moves for r in self.robots), "waits": sum(r.waits for r in self.robots),
             "plan_retries": self.plan_failures, "step_asides": self.step_asides, "replans": self.replans,
+            "breakdowns": len(self.breakdowns), "tasks_retried": sum(1 for t in done if t.attempts),
             "plan_ms_p95": round(sorted(self.plan_ms)[int(len(self.plan_ms) * 0.95)], 2) if self.plan_ms else 0.0,
         }
 
