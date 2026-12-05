@@ -90,3 +90,8 @@ def test_stats_summarise_the_last_minutes(fresh, api):
     assert 0 <= s["task_seconds_last_5_min"]["p50"] <= s["task_seconds_last_5_min"]["p95"] < 5
     assert s["robots"]["offline"] >= 1 and s["robots"]["active"] >= 2
     assert s["queue"]["ready"] >= 1
+
+
+def test_monitor_page_is_served(api):
+    res = api.get("/monitor")
+    assert res.status_code == 200 and "RoboFlow monitor" in res.text and 'fetch("stats")' in res.text

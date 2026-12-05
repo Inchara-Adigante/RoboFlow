@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 from psycopg.rows import dict_row
 import redis
@@ -344,6 +345,12 @@ def requeue_expired(request: Request) -> dict:
     """Sweep now. The API also sweeps by itself every ROBOFLOW_REQUEUE_EVERY seconds (default 5)."""
     ids = sweep_expired(request.app)
     return {"requeued": len(ids), "task_ids": ids}
+
+
+@app.get("/monitor", include_in_schema=False)
+def monitor() -> FileResponse:
+    """Live monitor page: throughput, task times, queue and every robot's state, refreshed every 2 seconds."""
+    return FileResponse(Path(__file__).parent / "static" / "monitor.html")
 
 
 @app.get("/metrics", include_in_schema=False)

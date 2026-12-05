@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoboFlow monitor</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d2422; --muted: #5f6b67; --line: #e3e0d6;
+    --good: #2a7f62; --warn: #b7791f; --bad: #c0392b; --accent: #00798c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141917; --panel: #1d2422; --ink: #ecebe6; --muted: #9aa5a1; --line: #2f3835;
+            --good: #4fbf93; --warn: #e0a526; --bad: #ef6f5e; --accent: #4fb3c3; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin: 0; }
+  .status { color: var(--muted); font-size: 13px; }
+  .status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good);
+                 margin-right: 6px; vertical-align: middle; }
+  .status.down .dot { background: var(--bad); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 18px 0; }
+  .tile, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .tile .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .tile .value { font-size: 28px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .tile .sub { color: var(--muted); font-size: 12px; }
+  .panel h2 { font-size: 15px; margin: 0 0 10px; }
+  .panel h2 .sub { color: var(--muted); font-weight: 400; }
+  .panel + .panel { margin-top: 12px; }
+  svg { width: 100%; height: 120px; display: block; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; color: #fff; }
+  .pill.active { background: var(--good); } .pill.silent { background: var(--warn); } .pill.offline { background: var(--bad); }
+  .bar { width: 90px; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; display: inline-block;
+         vertical-align: middle; margin-right: 6px; }
+  .bar span { display: block; height: 100%; background: var(--accent); }
+  .scroll { overflow-x: auto; }
+  .empty { color: var(--muted); padding: 10px 0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>RoboFlow monitor</h1>
+    <div class="status" id="status"><span class="dot"></span>connecting…</div>
+  </header>
+
+  <section class="tiles">
+    <div class="tile"><div class="label">Completed, last minute</div><div class="value" id="done">–</div>
+      <div class="sub" id="done-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Task time p50 / p95</div><div class="value" id="time">–</div>
+      <div class="sub">claim → complete, last 5 min</div></div>
+    <div class="tile"><div class="label">Queue</div><div class="value" id="queue">–</div>
+      <div class="sub" id="queue-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Robots</div><div class="value" id="robots">–</div>
+      <div class="sub" id="robots-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Requeued, last minute</div><div class="value" id="requeued">–</div>
+      <div class="sub" id="requeued-sub">&nbsp;</div></div>
+  </section>
+
+  <section class="panel">
+    <h2>Tasks completed every 5 seconds, last 2 minutes <span class="sub" id="peak"></span></h2>
+    <svg id="chart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Completions over time"></svg>
+  </section>
+
+  <section class="panel">
+    <h2>Fleet</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Robot</th><th>Status</th><th>Battery</th><th>Last heard</th><th>Tasks in hand</th>
+          <th>Breakdowns</th></tr></thead>
+        <tbody id="fleet"><tr><td colspan="6" class="empty">No robots yet.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+const SILENT_AFTER = 30;
+const $ = (id) => document.getElementById(id);
+const fmt = (s) => s == null ? "–" : s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(1)} s`;
+
+function chart(values) {
+  const svg = $("chart"), w = 600, h = 120, pad = 6;
+  const max = Math.max(1, ...values), step = w / values.length;
+  const color = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+  svg.innerHTML = values.map((v, i) => {
+    const bh = (h - pad) * v / max;
+    return `<rect x="${i * step + 1}" y="${h - bh}" width="${step - 2}" height="${bh}" rx="2" fill="${color}">` +
+           `<title>${v} completed</title></rect>`;
+  }).join("");
+  $("peak").textContent = `· peak ${max}`;
+}
+
+function fleet(robots) {
+  if (!robots.length) return;
+  $("fleet").innerHTML = robots.map((r) => {
+    const state = r.status === "offline" ? "offline" : r.seconds_since_seen > SILENT_AFTER ? "silent" : "active";
+    const battery = r.battery == null ? "–" :
+      `<span class="bar"><span style="width:${r.battery}%"></span></span>${r.battery.toFixed(0)}%`;
+    const why = r.offline_reason ? ` <span class="sub">${r.offline_reason.replace(/</g, "&lt;")}</span>` : "";
+    return `<tr><td>${r.robot_id}</td><td><span class="pill ${state}">${state}</span>${why}</td><td>${battery}</td>` +
+           `<td>${fmt(r.seconds_since_seen)} ago</td><td>${r.open_tasks}</td><td>${r.breakdowns}</td></tr>`;
+  }).join("");
+}
+
+async function refresh() {
+  try {
+    const [stats, robots] = await Promise.all([fetch("stats").then((r) => r.json()),
+                                               fetch("robots").then((r) => r.json())]);
+    const m = stats.last_minute, t = stats.task_seconds_last_5_min, q = stats.queue, f = stats.robots;
+    $("done").textContent = m.completed;
+    $("done-sub").textContent = `${(stats.tasks.completed || 0).toLocaleString()} completed in total`;
+    $("time").textContent = t.p50 == null ? "–" : `${fmt(t.p50)} / ${fmt(t.p95)}`;
+    $("queue").textContent = q.ready;
+    $("queue-sub").textContent = `waiting · ${q.leased} being worked on`;
+    $("robots").textContent = f.active;
+    $("robots-sub").textContent = `working · ${f.silent} silent · ${f.offline} offline`;
+    $("requeued").textContent = m.requeued;
+    $("requeued-sub").textContent = `${m.failed} given up after 3 attempts`;
+    chart(stats.completed_per_bucket);
+    fleet(robots);
+    $("status").className = "status";
+    $("status").innerHTML = `<span class="dot"></span>live · updated ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    $("status").className = "status down";
+    $("status").innerHTML = `<span class="dot"></span>API unreachable, retrying`;
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
