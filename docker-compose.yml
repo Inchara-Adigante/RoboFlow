@@ -1,4 +1,5 @@
-# docker compose up --build   ->  API on http://localhost:8000/docs
+# docker compose up --build   ->  API on http://localhost:8000/docs, live monitor on http://localhost:8000/monitor
+# docker compose --profile monitoring up --build   ->  also Prometheus on http://localhost:9090
 #   api       applies migrations on start, then serves; healthy once /ready reports PostgreSQL and Redis
 #   redis     task queue (leases) and live robot state
 #   postgres  tasks and their event history (source of truth)
@@ -40,6 +41,16 @@ services:
       test: ["CMD-SHELL", "pg_isready -U roboflow"]
       interval: 2s
       retries: 30
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: ["monitoring"]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - api
 
 volumes:
   pgdata:

@@ -88,13 +88,17 @@ def _owned_open_task(con, task_id: int, robot_id: str) -> dict:
     return row
 
 
-def complete_task(con, task_id: int, robot_id: str) -> None:
+def complete_task(con, task_id: int, robot_id: str) -> float:
+    """Mark the task done; returns the seconds since this robot claimed it."""
     with con.transaction():
         _owned_open_task(con, task_id, robot_id)
         con.execute("UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() "
                     "WHERE task_id = %s", (task_id,))
         con.execute("INSERT INTO task_events (task_id, status, robot_id) VALUES (%s, 'completed', %s)",
                     (task_id, robot_id))
+        return con.execute("""SELECT extract(epoch FROM clock_timestamp() - max(happened_at))::float AS s
+                                FROM task_events WHERE task_id = %s AND status = 'assigned'""",
+                           (task_id,)).fetchone()["s"] or 0.0
 
 
 def fail_task(con, task_id: int, robot_id: str, reason: str) -> tuple[bool, int]:
@@ -180,3 +184,33 @@ def list_robots(con) -> list[dict]:
                (SELECT count(*) FROM tasks t WHERE t.robot_id = r.robot_id
                                              AND t.status IN ('assigned', 'in_progress')) AS open_tasks
           FROM robots r ORDER BY length(robot_id), robot_id""").fetchall()
+
+
+# ---------------------------------------------------------------- live statistics
+def recent_stats(con, window_seconds: int = 120, bucket_seconds: int = 5) -> dict:
+    """Completions per bucket over the window (oldest first), plus the last minute's throughput and task times."""
+    buckets = window_seconds // bucket_seconds
+    counts = {r["ago"]: r["n"] for r in con.execute("""
+        SELECT floor(extract(epoch FROM clock_timestamp() - happened_at) / %(b)s)::int AS ago, count(*) AS n
+          FROM task_events
+         WHERE status = 'completed' AND happened_at > clock_timestamp() - make_interval(secs => %(w)s)
+         GROUP BY 1""", {"b": bucket_seconds, "w": window_seconds})}
+    minute = con.execute("""
+        SELECT count(*) FILTER (WHERE status = 'completed') AS completed,
+               count(*) FILTER (WHERE status = 'queued' AND detail IS NOT NULL) AS requeued,
+               count(*) FILTER (WHERE status = 'failed') AS failed
+          FROM task_events WHERE happened_at > clock_timestamp() - interval '1 minute'""").fetchone()
+    times = con.execute("""
+        SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY s) AS p50,
+               percentile_cont(0.95) WITHIN GROUP (ORDER BY s) AS p95
+          FROM (SELECT extract(epoch FROM c.happened_at - a.happened_at) AS s
+                  FROM task_events c
+                  CROSS JOIN LATERAL (SELECT max(happened_at) AS happened_at FROM task_events
+                                       WHERE task_id = c.task_id AND status = 'assigned'
+                                         AND happened_at <= c.happened_at) a
+                 WHERE c.status = 'completed' AND c.happened_at > clock_timestamp() - interval '5 minutes') d
+        """).fetchone()
+    return {"bucket_seconds": bucket_seconds,
+            "completed_per_bucket": [counts.get(ago, 0) for ago in range(buckets - 1, -1, -1)],
+            "last_minute": minute,
+            "task_seconds_last_5_min": {k: round(v, 3) if v is not None else None for k, v in times.items()}}
