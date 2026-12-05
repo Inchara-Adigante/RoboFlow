@@ -94,6 +94,7 @@ def test_random_breakdowns_never_lose_or_repeat_a_task():
     assert done_once(f, 120)
     assert s["breakdowns"] >= 10 and s["tasks_retried"] >= 10
     assert all(t.attempts == len(t.history) for t in f.finished)
+    assert len(f.recovery_ticks) == s["breakdowns"] and s["mean_recovery_ticks"] < 30    # picked up again quickly
 
 
 def test_breakdowns_are_reproducible():
