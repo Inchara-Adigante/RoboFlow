@@ -347,6 +347,42 @@ tests now fire 100 concurrent requests on every CI run: 100 different tasks, and
 Still planned: **failure-recovery benchmarks** (time until a failed robot's task is picked up again, tasks lost:
 target 0) with the simulated robots of stages 3–4, and routing efficiency under traffic.
 
+## Monitoring
+
+![Live monitor](docs/images/monitor.png)
+
+*`/monitor` during a live run: 10 robots working through a backlog, R4 reported a drive motor fault, R8 has gone
+quiet (it turns "silent" after 30 s without a heartbeat, and its task has already been requeued).*
+
+| Endpoint | What it shows |
+|---|---|
+| `GET /monitor` | Live page, refreshed every 2 s: completions per 5 s over the last 2 minutes, task time p50/p95, queue depth, robots working / silent / offline, requeues, and every robot's status, battery and last contact |
+| `GET /stats` | The same numbers as JSON |
+| `GET /metrics` | Prometheus metrics (below) |
+
+Prometheus metrics:
+
+| Metric | Type | Labels |
+|---|---|---|
+| `roboflow_http_requests_total` | counter | method, route (the template, e.g. `/tasks/{task_id}`), status |
+| `roboflow_http_request_duration_seconds` | histogram | route |
+| `roboflow_tasks_finished_total` | counter | outcome: completed, failed |
+| `roboflow_tasks_requeued_total` | counter | reason: lease_expired, robot_failed, robot_offline, forgotten |
+| `roboflow_task_duration_seconds` | histogram | claim → completion |
+| `roboflow_tasks` | gauge | status (read from PostgreSQL at scrape time) |
+| `roboflow_queue_depth` | gauge | state: ready, leased (read from Redis) |
+| `roboflow_robots` · `roboflow_robot_battery_percent` · `roboflow_robot_seconds_since_seen` | gauge | status / robot |
+
+The gauges are read from PostgreSQL and Redis when Prometheus scrapes, so they are correct however many API
+processes are running; counters are per process. `docker compose --profile monitoring up` also starts Prometheus on
+port 9090, scraping the API every 5 seconds (`deploy/prometheus.yml`). Useful queries:
+
+```promql
+rate(roboflow_tasks_finished_total{outcome="completed"}[1m]) * 60        # tasks per minute
+histogram_quantile(0.95, rate(roboflow_task_duration_seconds_bucket[5m])) # p95 task time
+sum by (reason) (rate(roboflow_tasks_requeued_total[5m]))                 # why work is being redone
+```
+
 ## Roadmap
 
 | Stage | Scope | Status |
@@ -356,7 +392,7 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 | **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
 | **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking; fleet driven through the live backend; scaling and allocation benchmarks | ✅ Done |
 | **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice; recovery benchmarks | ✅ Done |
-| **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Next: monitoring |
+| **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | In progress: recovery benchmarks ✅ · monitoring ✅ |
 
 ## Run it
 
@@ -364,16 +400,18 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 76 tests (needs PostgreSQL and Redis running)
+make test      # 0 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies
-the migrations on start and reports healthy once `/ready` sees both services.
+the migrations on start and reports healthy once `/ready` sees both services. Open http://localhost:8000/monitor
+for the live monitor; add `--profile monitoring` for Prometheus on http://localhost:9090.
 
 ```bash
 python scripts/benchmark_routes.py     # routing benchmark on the 50 x 50 warehouse
 python scripts/load_test.py            # 1,000 task requests from 100 concurrent clients, then 10 robots
 python scripts/benchmark_fleet.py      # fleet scaling, allocation, and 10 robots through the live backend
+python scripts/benchmark_recovery.py   # breakdowns, blocked aisles, batteries, and live chaos through the backend
 pip install -r requirements-dev.txt && python scripts/animate_fleet.py   # regenerate docs/images/fleet.gif
 python scripts/make_layout.py          # regenerate the default layout
 ```
