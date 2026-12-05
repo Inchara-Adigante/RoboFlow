@@ -6,9 +6,10 @@
 avoid racks, obstacles and each other, and carry inventory between storage racks and packing stations, coordinated by
 a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 
-> **Status: in progress.** The 50 × 50 warehouse, A\* routing, the task backend (REST API, Redis queue, PostgreSQL)
-> and a 10-robot fleet with dynamic allocation and collision-free traffic are built, tested and benchmarked. Failure
-> recovery is next (see the [roadmap](#roadmap)).
+> **Status: complete.** The 50 × 50 warehouse, A\* routing, the task backend (REST API, Redis queue, PostgreSQL),
+> a 10-robot fleet with dynamic allocation and collision-free traffic, failure recovery (breakdowns, blocked aisles,
+> batteries, silent robots) and live monitoring (Prometheus metrics and a monitor page) are built, tested and
+> benchmarked. 102 tests; every stage on the [roadmap](#roadmap) is done.
 
 ## Targets
 
@@ -18,26 +19,28 @@ a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 | **A\* pathfinding and obstacle avoidance** | ✅ 0.15 ms per route on the 50 × 50 grid |
 | **Dynamic task allocation** (each task goes to the best free robot) | ✅ nearest free robot, including robots on their way home |
 | **100 concurrent task requests** through the REST API | ✅ ~405 requests/s, p95 265 ms, 0 errors, every task stored and queued once |
-| **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | ✅ Redis leased queue · PostgreSQL persistence · Docker Compose |
+| **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | ✅ Redis leased queue · PostgreSQL persistence · Docker Compose (+ Prometheus) |
+| **Failure recovery** | ✅ breakdowns, blocked aisles, low batteries, robots that go silent; heartbeats; every task done exactly once |
+| **Monitoring** | ✅ Prometheus `/metrics`, live `/monitor` page |
 | **Benchmarks:** response latency, task throughput, failure recovery | ✅ Routing · latency and throughput · failure recovery: 200/200 tasks done with 20 robots failing, 0 lost, 0 duplicated |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    C["Clients<br/>(WMS, operators,<br/>load tests)"] -->|"REST: create task,<br/>status, routes"| API["FastAPI<br/>backend"]
-    API -->|enqueue| Q[("Redis<br/>task queue +<br/>live robot state")]
-    Q -->|next task| S["Scheduler<br/>dynamic allocation"]
-    S -->|assign| R["10 simulated robots<br/>A* routes · collision-free moves"]
-    R -->|position, done, failed| Q
-    S -->|"retry on failure"| Q
-    API --> DB[("PostgreSQL<br/>tasks, events,<br/>benchmark results")]
-    S --> DB
-    G["50 × 50 warehouse<br/>racks · aisles · stations"] --- R
+    C["Clients<br/>(WMS, operators,<br/>load tests)"] -->|"POST /tasks"| API["FastAPI backend"]
+    API -->|"save first"| DB[("PostgreSQL<br/>tasks · task events · robots")]
+    API -->|enqueue| Q[("Redis<br/>leased priority queue")]
+    R["Fleet: 10 simulated robots<br/>space-time A* · reservations<br/>step-aside · re-planning"] -->|"claim · heartbeat ·<br/>complete · fail · offline"| API
+    Q -->|"most urgent task,<br/>leased to one robot"| API
+    SW["lease sweeper"] -->|"requeue tasks of<br/>silent robots"| Q
+    API -->|"/metrics · /stats"| M["Prometheus · /monitor"]
+    G["50 × 50 warehouse<br/>racks · aisles · stations · chargers"] --- R
 ```
 
-Built so far: the warehouse model, A\* routing and the route API. Redis, PostgreSQL and the scheduler are part of
-the Docker Compose setup and are wired in during stages 2–4.
+PostgreSQL holds the truth about every task and robot; Redis holds the queue and the leases and can be rebuilt from
+PostgreSQL. Robots claim work, keep their leases alive with heartbeats, and report completion, failure or a
+breakdown; a robot that goes quiet loses its lease and its task goes to another robot.
 
 ## Traffic control
 
@@ -87,6 +90,12 @@ The simulation also found two real bugs:
   arrivals) finishes with 0 collisions and 0 gridlocks.
 
 ### Failure recovery
+
+![A robot breaks down and aisles are blocked; the fleet recovers](docs/images/recovery.gif)
+
+*`python scripts/animate_fleet.py --recovery`: R1 breaks down carrying a bin (red cross) and another robot takes over
+its task; at tick 200, four aisle cells right in front of moving robots are blocked (pink) and every robot re-plans.
+The collision check runs on every frame.*
 
 Things go wrong on a warehouse floor. The simulation handles three kinds of failure, and in every case each task is
 still done **exactly once** and no two robots ever meet:
@@ -192,7 +201,21 @@ shrinks under heavier load, when fewer robots are free to choose from.
 
 **Live**: 10 simulated robots, 200 tasks through the real backend (tasks created with `POST /tasks`, claimed from the
 Redis queue with `POST /robots/{id}/claim`, reported with `POST /tasks/{id}/complete`): all 200 completed in
-PostgreSQL, each recorded against the robot that did it, queue empty afterwards. 1.95 s wall time, 632 API calls.
+PostgreSQL, each recorded against the robot that did it, queue empty afterwards. 3.1 s wall time, 632 API calls.
+
+**Routing under traffic**: the same scaling runs, from the planner's side.
+
+| Robots | Plans per task | Failed plans per task | Plan time p95 | Waits per task | Travel efficiency |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2.0 | 0.0 | 0.49 ms | 0.0 | 1.00 |
+| 2 | 2.6 | 0.6 | 1.12 ms | 0.1 | 0.97 |
+| 5 | 4.8 | 2.8 | 2.28 ms | 0.4 | 0.88 |
+| 10 | 9.2 | 7.2 | 0.52 ms | 0.4 | 0.71 |
+
+A lone robot plans twice per task (to the rack, to the station) and never waits. With 10 robots most extra plans
+are retries when another robot is standing on the goal; those fail in microseconds (fail-fast), which is why the
+p95 planning time stays under 2.5 ms. The cost of traffic shows up as longer routes (travel efficiency 0.71), not as
+waiting in place.
 
 ## Tasks
 
@@ -392,7 +415,7 @@ sum by (reason) (rate(roboflow_tasks_requeued_total[5m]))                 # why 
 | **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
 | **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking; fleet driven through the live backend; scaling and allocation benchmarks | ✅ Done |
 | **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice; recovery benchmarks | ✅ Done |
-| **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | In progress: recovery benchmarks ✅ · monitoring ✅ |
+| **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics: Prometheus and a monitor page | ✅ Done |
 
 ## Run it
 
@@ -400,7 +423,7 @@ sum by (reason) (rate(roboflow_tasks_requeued_total[5m]))                 # why 
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 0 tests (needs PostgreSQL and Redis running)
+make test      # 102 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies
@@ -413,9 +436,10 @@ python scripts/load_test.py            # 1,000 task requests from 100 concurrent
 python scripts/benchmark_fleet.py      # fleet scaling, allocation, and 10 robots through the live backend
 python scripts/benchmark_recovery.py   # breakdowns, blocked aisles, batteries, and live chaos through the backend
 pip install -r requirements-dev.txt && python scripts/animate_fleet.py   # regenerate docs/images/fleet.gif
+python scripts/animate_fleet.py --recovery                               # regenerate docs/images/recovery.gif
 python scripts/make_layout.py          # regenerate the default layout
 ```
 
 ## Tech
 
-Python, FastAPI, Pydantic, Redis, PostgreSQL, Docker Compose, A\* search, pytest, GitHub Actions.
+Python, FastAPI, Pydantic, Redis (Lua scripts), PostgreSQL (psycopg 3, connection pool), Prometheus, Docker Compose, A\* and space-time A\* search, Pillow, pytest, GitHub Actions.
