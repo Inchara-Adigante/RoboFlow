@@ -27,6 +27,10 @@ to the rack) and the next free robot does it from the start, so no task is lost 
 'external' the task is handed back to the caller instead (Fleet.released), e.g. to report POST /tasks/{id}/fail.
 breakdown_rate injects random breakdowns: each tick, each working robot breaks down with that probability.
 
+Batteries (optional, Fleet(battery=Battery())): every move uses charge; a robot charges on its dock while idle.
+A robot only gets a task if it can drive start -> pick -> drop -> home with margin and still keep the reserve, so a
+working robot never runs flat. If one did anyway (a long detour), it would break down with reason "battery flat".
+
 Changes to the floor (an aisle blocked or cleared, a robot breaking down): every robot's future bookings are dropped and each robot is
 parked where it stands; then robots re-plan one by one around the robots still parked. Until a robot gets a new
 route it stays where it is, which everyone else planned around, so the bookings stay consistent at every tick.
@@ -46,6 +50,18 @@ DROP_TICKS = 2
 
 class CollisionError(AssertionError):
     pass
+
+
+@dataclass(frozen=True)
+class Battery:
+    moves_per_charge: int = 600         # a full battery drives this many cells
+    charge_per_tick: float = 1.0        # % gained per tick on the dock (empty to full in 100 ticks)
+    reserve: float = 10.0               # % never planned into
+    margin: float = 1.5                 # trips are budgeted at 1.5 x their shortest length (detours, traffic)
+
+    @property
+    def per_move(self) -> float:
+        return 100 / self.moves_per_charge
 
 
 @dataclass
@@ -84,13 +100,15 @@ class Robot:
     step_asides: int = 0
     free_since: int = 0
     breakdowns: int = 0
+    battery: float = 100.0
+    lowest_battery: float = 100.0
     moves: int = 0
     waits: int = 0
 
 
 class Fleet:
     def __init__(self, wh: Warehouse, robots: int = 10, allocation: str = "nearest", breakdown_rate: float = 0.0,
-                 repair_ticks: int = 60, seed: int = 0):
+                 repair_ticks: int = 60, seed: int = 0, battery: Battery | None = None):
         if robots > len(wh.chargers):
             raise ValueError(f"{robots} robots but only {len(wh.chargers)} chargers")
         if allocation not in ("nearest", "first_free", "external"):
@@ -110,6 +128,7 @@ class Fleet:
         self.plan_ms: list[float] = []
         self.replans = 0
         self.breakdown_rate, self.repair_ticks = breakdown_rate, repair_ticks
+        self.battery = battery
         self.rng = random.Random(seed)
         self.breakdowns: list[tuple[int, str, str]] = []            # (tick, robot, reason)
         self.released: list[Task] = []                              # tasks given back (allocation 'external')
@@ -118,6 +137,9 @@ class Fleet:
     # ---------------------------------------------------------------- input
     def submit(self, rack: str, destination: str) -> Task:
         task = Task(self._next_id, rack, destination, self.wh.pick_face(rack), self.wh.packing[destination], self.t)
+        if self.battery and not any(self.can_afford(Robot("", r.home, r.home), task.pick, task.drop)
+                                    for r in self.robots):
+            raise ValueError(f"{rack} -> {destination} is too far for any robot on one charge")
         self._next_id += 1
         self.pending.append(task)
         return task
@@ -132,6 +154,8 @@ class Fleet:
             raise ValueError(f"{robot_id} is busy")
         task = Task(self._next_id, rack, destination, self.wh.pick_face(rack), self.wh.packing[destination], self.t,
                     ref=ref)
+        if not self.can_afford(robot, task.pick, task.drop):
+            raise ValueError(f"{robot_id} doesn't have the charge for that trip")
         self._next_id += 1
         task.robot, task.assigned, task.start = robot.robot_id, self.t, robot.pos
         robot.task, robot.phase = task, "to_pick"
@@ -186,6 +210,17 @@ class Fleet:
         self._replan_all()                              # everyone whose route crossed its cell goes around
         return task
 
+    def _charge_and_check(self) -> None:
+        for r in self.robots:
+            if r.phase == "idle" and r.pos == r.home:
+                r.battery = min(100.0, r.battery + self.battery.charge_per_tick)
+            elif r.battery <= 0 and r.phase != "broken":
+                r.battery = 0.0
+                self.break_down(r.robot_id, reason="battery flat")    # towed and recharged during the repair
+        for r in self.robots:
+            if r.phase == "broken" and r.battery <= 0 and self.t >= r.busy_until - 1:
+                r.battery = 100.0
+
     def _random_breakdowns(self) -> None:
         if not self.breakdown_rate:
             return
@@ -217,6 +252,8 @@ class Fleet:
         self.t += 1
         for r in self.robots:
             self._arrive(r)
+        if self.battery:
+            self._charge_and_check()
         if self.t % 50 == 0:
             self.res.forget_before(self.t - 1)
 
@@ -230,6 +267,9 @@ class Fleet:
             free = [r for r in self.robots if self._free(r)]
             if not free:
                 return
+            free = [r for r in free if self.can_afford(r, task.pick, task.drop)]
+            if not free:
+                continue                                # everyone free is charging: a later task may be shorter
             if self.allocation == "nearest":
                 to_pick = self.dist.to(task.pick)
                 robot = min(free, key=lambda r: (to_pick.get(r.pos, 10**9), r.robot_id))
@@ -239,6 +279,16 @@ class Fleet:
             task.robot, task.assigned, task.start = robot.robot_id, self.t, robot.pos
             robot.task, robot.phase = task, "to_pick"
             self._go(robot, task.pick)
+
+    def can_afford(self, r: Robot, pick: Cell, drop: Cell) -> bool:
+        """Enough charge for start -> pick -> drop -> home, with margin, keeping the reserve."""
+        if self.battery is None:
+            return True
+        legs = [self.dist.between(r.pos, pick), self.dist.between(pick, drop), self.dist.between(drop, r.home)]
+        if None in legs:
+            return False
+        need = sum(legs) * self.battery.margin * self.battery.per_move
+        return r.battery - need >= self.battery.reserve
 
     def _go(self, r: Robot, target: Cell) -> None:
         # Don't stop or re-book here: other robots planned around this robot's current route (it may be passing
@@ -298,6 +348,9 @@ class Fleet:
                 r.waits += 1
             else:
                 r.moves += 1
+                if self.battery:
+                    r.battery -= self.battery.per_move
+                    r.lowest_battery = min(r.lowest_battery, r.battery)
             r.pos = nxt
 
     def _check(self, before: dict[str, Cell]) -> None:
@@ -361,6 +414,8 @@ class Fleet:
             "moves": sum(r.moves for r in self.robots), "waits": sum(r.waits for r in self.robots),
             "plan_retries": self.plan_failures, "step_asides": self.step_asides, "replans": self.replans,
             "breakdowns": len(self.breakdowns), "tasks_retried": sum(1 for t in done if t.attempts),
+            "flat_batteries": sum(1 for _, _, why in self.breakdowns if why == "battery flat"),
+            "lowest_battery": round(min(r.lowest_battery for r in self.robots), 1),
             "plan_ms_p95": round(sorted(self.plan_ms)[int(len(self.plan_ms) * 0.95)], 2) if self.plan_ms else 0.0,
         }
 

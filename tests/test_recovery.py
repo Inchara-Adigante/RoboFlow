@@ -115,3 +115,51 @@ def test_external_allocation_hands_the_task_back():
     with pytest.raises(ValueError, match="already broken"):
         f.break_down("R1")
     assert "R1" not in [r.robot_id for r in f.free_robots()]
+
+
+# ---------------------------------------------------------------- batteries
+def test_small_batteries_slow_the_fleet_down_but_nobody_runs_flat():
+    from roboflow.fleet import Battery
+    pack = Battery(moves_per_charge=500, charge_per_tick=0.5)
+    f = busy_fleet(tasks=120, seed=6, battery=pack)
+    f.run_until_done(max_ticks=60_000)
+    plain = busy_fleet(tasks=120, seed=6)
+    plain.run_until_done()
+    s = f.stats()
+    assert done_once(f, 120)
+    assert s["flat_batteries"] == 0 and s["lowest_battery"] >= pack.reserve - 1     # reserve kept (± detours)
+    assert s["lowest_battery"] < 40                                                  # batteries really were used
+    assert s["tasks_per_100_ticks"] < plain.stats()["tasks_per_100_ticks"]           # charging costs time
+
+
+def test_a_robot_without_the_charge_for_a_trip_is_not_given_it():
+    from roboflow.fleet import Battery
+    f = Fleet(WH, robots=2, battery=Battery())
+    f.robots[0].battery = 12.0                     # just above the 10 % reserve: can't afford a real trip
+    task = f.submit("AA10", "P4")
+    f.step()
+    assert task.robot == "R2"
+    with pytest.raises(ValueError, match="charge"):
+        f.assign("R1", "AA10", "P4")
+
+
+def test_a_trip_longer_than_one_charge_is_refused():
+    from roboflow.fleet import Battery
+    f = Fleet(WH, robots=2, battery=Battery(moves_per_charge=100))
+    with pytest.raises(ValueError, match="too far"):
+        f.submit("AA10", "P1")
+
+
+def test_a_flat_battery_is_a_breakdown_and_the_robot_is_recharged_during_repair():
+    from roboflow.fleet import Battery
+    f = busy_fleet(tasks=10, battery=Battery())
+    while not f.robots[0].task:
+        f.step()
+    for _ in range(3):
+        f.step()
+    f.robots[0].battery = 0.01                      # a battery fault mid-trip
+    while f.robots[0].phase != "broken":
+        f.step()
+    assert f.breakdowns[-1][1:] == ("R1", "battery flat")
+    f.run_until_done()
+    assert done_once(f, 10) and f.robots[0].battery > 50
