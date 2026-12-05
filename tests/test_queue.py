@@ -84,3 +84,14 @@ def test_rebuild_after_redis_is_wiped(q):
     q.rebuild(rows)
     assert q.depth() == {"ready": 2, "leased": 1}          # leased task isn't duplicated
     assert [q.claim("R2"), q.claim("R2"), q.claim("R2")] == [31, 32, None]
+
+
+def test_only_the_lease_holder_can_extend_it(q):
+    q.enqueue(1, 3)
+    assert q.claim("R1", lease_seconds=0.05) == 1
+    assert not q.extend(1, "R2", 60)                     # not R2's task
+    assert q.extend(1, "R1", 60)
+    time.sleep(0.1)
+    assert q.requeue_expired() == []                     # extended: still R1's
+    q.ack(1)
+    assert not q.extend(1, "R1", 60)                     # finished tasks can't be extended

@@ -95,6 +95,15 @@ class NewTask(BaseModel):
                                    description="Send the same id when retrying, so the task is created once")
 
 
+class Heartbeat(BaseModel):
+    battery: float | None = Field(None, ge=0, le=100, description="Charge in %, if the robot reports it")
+    lease_seconds: float = Field(30, gt=0, le=600, description="New lease for every task the robot holds")
+
+
+class Breakdown(BaseModel):
+    reason: str = Field("breakdown", min_length=1, max_length=200, examples=["drive motor fault"])
+
+
 class RobotReport(BaseModel):
     robot_id: str = Field(min_length=1, max_length=20, examples=["R1"])
     reason: str | None = Field(None, max_length=200, examples=["gripper jammed"])
@@ -206,8 +215,11 @@ def cancel_task(task_id: int, pool=Depends(get_pool), queue=Depends(get_queue)) 
 @app.post("/robots/{robot_id}/claim", response_model=None)
 def claim_task(robot_id: str, lease_seconds: float = Query(30, gt=0, le=600), pool=Depends(get_pool),
                queue=Depends(get_queue)) -> Response | dict:
-    """A free robot asks for work: it gets the most urgent task, leased for lease_seconds. 204 if none."""
+    """A free robot asks for work: it gets the most urgent task, leased for lease_seconds. 204 if none.
+    409 if the robot is offline (broken down and not yet back online)."""
     with pool.connection() as con:
+        if store.touch_robot(con, robot_id)["status"] == "offline":
+            raise HTTPException(409, f"{robot_id} is offline; POST /robots/{robot_id}/online once it is repaired")
         while (task_id := queue.claim(robot_id, lease_seconds)) is not None:
             task = store.assign_task(con, task_id, robot_id)
             if task:
@@ -244,6 +256,49 @@ def fail_task(task_id: int, report: RobotReport, pool=Depends(get_pool), queue=D
         else:
             queue.ack(task_id)
         return store.get_task(con, task_id)
+
+
+@app.get("/robots")
+def list_robots(pool=Depends(get_pool)) -> list[dict]:
+    """Every robot the API has heard from: status, battery, seconds since last contact, tasks in hand."""
+    with pool.connection() as con:
+        return store.list_robots(con)
+
+
+@app.post("/robots/{robot_id}/heartbeat")
+def heartbeat(robot_id: str, beat: Heartbeat, pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
+    """A working robot checks in: its leases are extended, so a long trip isn't mistaken for a silent robot."""
+    with pool.connection() as con:
+        robot = store.touch_robot(con, robot_id, beat.battery)
+        if robot["status"] == "offline":
+            raise HTTPException(409, f"{robot_id} is offline")
+        held = store.open_tasks_of(con, robot_id)
+    extended = [t for t in held if queue.extend(t, robot_id, beat.lease_seconds)]
+    return {"robot_id": robot_id, "battery": robot["battery"], "extended": extended,
+            "lost": sorted(set(held) - set(extended))}        # leases that had already run out
+
+
+@app.post("/robots/{robot_id}/offline")
+def robot_offline(robot_id: str, report: Breakdown, pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
+    """The robot broke down: it gets no more work, and its tasks go straight back to the queue for other robots
+    (each counts a failed attempt) instead of waiting for their leases to run out."""
+    with pool.connection() as con:
+        results = store.robot_offline(con, robot_id, report.reason)
+        for task_id, retried, priority in results:
+            if retried:
+                queue.release(task_id, priority)
+            else:
+                queue.ack(task_id)
+        robot = next(r for r in store.list_robots(con) if r["robot_id"] == robot_id)
+    return {**robot, "requeued": [t for t, retried, _ in results if retried],
+            "gave_up": [t for t, retried, _ in results if not retried]}
+
+
+@app.post("/robots/{robot_id}/online")
+def robot_online(robot_id: str, pool=Depends(get_pool)) -> dict:
+    """Repaired: the robot can claim work again."""
+    with pool.connection() as con:
+        return store.robot_online(con, robot_id)
 
 
 @app.post("/maintenance/requeue-expired")

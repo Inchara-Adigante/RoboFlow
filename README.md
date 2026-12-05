@@ -158,6 +158,10 @@ every task's state and history.
 | `POST /robots/{id}/claim?lease_seconds=30` | A free robot gets the most urgent task (oldest first within a priority), leased to it; 204 if there's none |
 | `POST /tasks/{id}/complete` | The robot holding the task finished it |
 | `POST /tasks/{id}/fail` | The robot couldn't finish; the task is retried by the next free robot, up to 3 attempts in total |
+| `POST /robots/{id}/heartbeat` | A working robot checks in (optionally with its battery %): every lease it holds is extended, so a long trip isn't mistaken for a silent robot. Reports any task whose lease had already run out |
+| `POST /robots/{id}/offline` | The robot broke down: it gets no more work (claims answer 409) and its tasks go **straight back** to the queue, each counting a failed attempt, instead of waiting for their leases to run out |
+| `POST /robots/{id}/online` | Repaired: the robot can claim work again |
+| `GET /robots` | Every robot heard from: status, battery, seconds since last contact, breakdowns, tasks in hand |
 | `POST /maintenance/requeue-expired` | Sweep now: tasks whose robot went silent past its lease go back to the front of their priority (the API also sweeps by itself every 5 s) |
 | `GET /queue` | Redis queue depth (ready, leased) and task counts by status |
 | `GET /health` · `GET /ready` | Liveness; readiness checks PostgreSQL and Redis and answers 503 naming whichever is down |
@@ -171,6 +175,9 @@ How the queue stays correct:
   requeued; a robot that reports back after losing its lease is refused, so the task is never done twice.
 - **PostgreSQL is the source of truth.** A task is saved before it's queued. If Redis is down when a task arrives, or
   Redis loses its data, the queue is rebuilt from the database on startup.
+- **Two ways to notice a failed robot.** A robot that can still talk reports `offline` and its tasks move to
+  other robots at once; a robot that just goes quiet stops sending heartbeats, and its leases run out. A task that
+  breaks 3 robots is marked failed instead of breaking a 4th.
 - **Recovery runs by itself.** A background sweeper requeues expired leases every few seconds, and keeps running
   through a temporary outage.
 
@@ -293,7 +300,7 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 | **1. Warehouse + A\*** | 50 × 50 grid with racks, pick faces, packing and charging stations; A\* routing around obstacles | ✅ Done |
 | **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
 | **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking; fleet driven through the live backend; scaling and allocation benchmarks | ✅ Done |
-| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | In progress: simulation ✅ |
+| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | In progress: simulation ✅ · API ✅ · recovery benchmark next |
 | **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Planned |
 
 ## Run it
