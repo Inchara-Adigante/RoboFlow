@@ -98,6 +98,8 @@ class NewTask(BaseModel):
 class Heartbeat(BaseModel):
     battery: float | None = Field(None, ge=0, le=100, description="Charge in %, if the robot reports it")
     lease_seconds: float = Field(30, gt=0, le=600, description="New lease for every task the robot holds")
+    task_ids: list[int] | None = Field(None, description="Tasks the robot actually has. Any other task the API thinks "
+                                       "it holds (e.g. from before a reboot) goes back to the queue at once")
 
 
 class Breakdown(BaseModel):
@@ -273,9 +275,17 @@ def heartbeat(robot_id: str, beat: Heartbeat, pool=Depends(get_pool), queue=Depe
         if robot["status"] == "offline":
             raise HTTPException(409, f"{robot_id} is offline")
         held = store.open_tasks_of(con, robot_id)
+        dropped = []
+        if beat.task_ids is not None:                     # the robot forgot these: don't wait for their leases
+            for task_id in sorted(set(held) - set(beat.task_ids)):
+                retried, priority = store.fail_task(con, task_id, robot_id, "robot no longer has it (restarted?)")
+                queue.release(task_id, priority) if retried else queue.ack(task_id)
+                dropped.append(task_id)
+            held = [t for t in held if t in beat.task_ids]
     extended = [t for t in held if queue.extend(t, robot_id, beat.lease_seconds)]
     return {"robot_id": robot_id, "battery": robot["battery"], "extended": extended,
-            "lost": sorted(set(held) - set(extended))}        # leases that had already run out
+            "lost": sorted(set(held) - set(extended)),       # leases that had already run out
+            "dropped": dropped}
 
 
 @app.post("/robots/{robot_id}/offline")

@@ -79,6 +79,7 @@ class Task:
     done: int | None = None
     ref: int | None = None              # id of the task in the backend, when it came from the API
     attempts: int = 0                   # robots that broke down while doing it
+    released_at: int | None = None      # tick it went back to the queue after a breakdown
     history: list[str] = field(default_factory=list)
 
 
@@ -132,6 +133,7 @@ class Fleet:
         self.rng = random.Random(seed)
         self.breakdowns: list[tuple[int, str, str]] = []            # (tick, robot, reason)
         self.released: list[Task] = []                              # tasks given back (allocation 'external')
+        self.recovery_ticks: list[int] = []                         # breakdown -> another robot has the task
         self._next_id = 1
 
     # ---------------------------------------------------------------- input
@@ -168,6 +170,9 @@ class Fleet:
         if any(r.pos == cell for r in self.robots):
             raise ValueError(f"a robot is standing on {cell}")
         self.wh.block(cell)                             # raises for racks, walls, stations and chargers
+        if not self._connected():
+            self.wh.unblock(cell)
+            raise LayoutError(f"blocking {cell} would cut off part of the floor")
         tasks = self.pending + [r.task for r in self.robots if r.task]
         try:
             moved = {t.task_id: self.wh.pick_face(t.rack) for t in tasks if t.pick == cell}
@@ -184,6 +189,17 @@ class Fleet:
                 r.target, r.resume_target = r.resume_target, None
         self._replan_all()
 
+    def _connected(self) -> bool:
+        """Every free cell can still reach every other one (no robot, rack face or station walled in)."""
+        free = self.wh.free_cells()
+        seen, queue = {free[0]}, deque([free[0]])
+        while queue:
+            for nxt in self.wh.neighbors(queue.popleft()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        return len(seen) == len(free)
+
     def unblock(self, cell: Cell) -> None:
         self.wh.unblock(cell)
         self._replan_all()                              # shorter routes may be possible again
@@ -199,6 +215,7 @@ class Fleet:
             task.attempts += 1
             task.history.append(f"tick {self.t}: {robot_id} {reason}" + (" (carrying the bin)" if task.picked else ""))
             task.robot = task.assigned = task.start = task.picked = None
+            task.released_at = self.t
             if self.allocation == "external":
                 self.released.append(task)
             else:
@@ -276,6 +293,9 @@ class Fleet:
             else:
                 robot = min(free, key=lambda r: (r.free_since, r.robot_id))
             self.pending.remove(task)
+            if task.released_at is not None:
+                self.recovery_ticks.append(self.t - task.released_at)
+                task.released_at = None
             task.robot, task.assigned, task.start = robot.robot_id, self.t, robot.pos
             robot.task, robot.phase = task, "to_pick"
             self._go(robot, task.pick)
@@ -414,6 +434,8 @@ class Fleet:
             "moves": sum(r.moves for r in self.robots), "waits": sum(r.waits for r in self.robots),
             "plan_retries": self.plan_failures, "step_asides": self.step_asides, "replans": self.replans,
             "breakdowns": len(self.breakdowns), "tasks_retried": sum(1 for t in done if t.attempts),
+            "mean_recovery_ticks": round(sum(self.recovery_ticks) / len(self.recovery_ticks), 1)
+            if self.recovery_ticks else 0.0,
             "flat_batteries": sum(1 for _, _, why in self.breakdowns if why == "battery flat"),
             "lowest_battery": round(min(r.lowest_battery for r in self.robots), 1),
             "plan_ms_p95": round(sorted(self.plan_ms)[int(len(self.plan_ms) * 0.95)], 2) if self.plan_ms else 0.0,

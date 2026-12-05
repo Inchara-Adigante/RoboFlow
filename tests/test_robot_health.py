@@ -66,3 +66,16 @@ def test_a_task_that_keeps_breaking_robots_is_given_up(fresh, api):
     assert out["gave_up"] == [t["task_id"]]
     assert api.get(f"/tasks/{t['task_id']}").json()["status"] == "failed"
     assert api.get("/queue").json()["redis"] == {"ready": 0, "leased": leased_before}
+
+
+def test_a_restarted_robot_hands_back_tasks_it_no_longer_has(fresh, api):
+    # Found by the live recovery benchmark: a robot that went silent came back after its repair and kept sending
+    # heartbeats, which renewed the lease on a task it had forgotten. Now it says which tasks it really has.
+    old, new = task(api, priority=1), task(api, priority=2)
+    claim(api, "R9", lease=600)                                    # gets `old`, then "reboots"
+    beat = api.post("/robots/R9/heartbeat", json={"task_ids": []}).json()
+    assert beat["dropped"] == [old["task_id"]] and beat["extended"] == []
+    assert claim(api, "R10").json()["task_id"] == old["task_id"]   # straight back to work, no 10-minute wait
+    claim(api, "R9")
+    beat = api.post("/robots/R9/heartbeat", json={"task_ids": [new["task_id"]]}).json()
+    assert beat["extended"] == [new["task_id"]] and beat["dropped"] == []
