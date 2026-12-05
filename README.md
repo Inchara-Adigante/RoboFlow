@@ -19,7 +19,7 @@ a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 | **Dynamic task allocation** (each task goes to the best free robot) | ✅ nearest free robot, including robots on their way home |
 | **100 concurrent task requests** through the REST API | ✅ ~405 requests/s, p95 265 ms, 0 errors, every task stored and queued once |
 | **Redis task queues**, **PostgreSQL persistence**, **Docker deployment** | ✅ Redis leased queue · PostgreSQL persistence · Docker Compose |
-| **Benchmarks:** response latency, task throughput, failure recovery | Routing ✅ · latency and throughput ✅ · failure recovery: stage 4 |
+| **Benchmarks:** response latency, task throughput, failure recovery | ✅ Routing · latency and throughput · failure recovery: 200/200 tasks done with 20 robots failing, 0 lost, 0 duplicated |
 
 ## Architecture
 
@@ -106,6 +106,61 @@ Tested (`tests/test_recovery.py`): a robot breaks down while carrying a bin, sit
 drives around it, and another robot delivers the bin; 120 tasks with random breakdowns (more than 10) are each done
 once; a cell blocked right in front of a moving robot is never entered; with small batteries the fleet is slower
 (4.65 vs 7.65 tasks per 100 ticks) but no robot runs flat (lowest charge 18.6%).
+
+### Recovery benchmarks
+
+`python scripts/benchmark_recovery.py` (raw numbers in [docs/recovery_benchmark.json](docs/recovery_benchmark.json)).
+10 robots, 200 tasks, mean of 3 seeds. Every run checks that each task is done exactly once and that no two robots
+ever meet.
+
+**Breakdowns** at random while working, each repaired after 60 ticks:
+
+| Breakdown chance (per robot, per tick) | Breakdowns | Tasks redone by another robot | Breakdown → new robot | Throughput |
+|---:|---:|---:|---:|---:|
+| 0 | 0 | 0 | – | 100% |
+| 0.1% | 27 | 24 | 12 ticks | 91% |
+| 0.2% | 61 | 47 | 15 ticks | 80% |
+| 0.5% | 167 | 88 | 18 ticks | 62% |
+
+Lost tasks: 0. Tasks done twice: 0. Throughput falls about in line with the robot-time lost to repairs.
+
+**Blocked aisles**: random aisle cells blocked at tick 100, while robots are moving:
+
+| Cells blocked | Throughput | Travel efficiency | Whole-fleet re-plans |
+|---:|---:|---:|---:|
+| 0 | 100% | 0.71 | 0 |
+| 10 | 100% | 0.71 | 10 |
+| 25 | 100% | 0.72 | 25 |
+| 50 | 97% | 0.72 | 50 |
+
+The warehouse has parallel aisles, so there is almost always a detour. The first version of this benchmark
+gridlocked: 25 random blocks closed both ends of a short aisle, its racks could never be picked, and robots waited for
+them forever. Blocking a cell that would wall off part of the floor is now refused.
+
+**Batteries**, charging on the dock at 1% per tick:
+
+| Battery | Throughput | Lowest charge seen | Flat batteries |
+|---|---:|---:|---:|
+| unlimited | 100% | 100% | 0 |
+| 600 moves | 54% | 14.3% | 0 |
+| 400 moves | 50% | 17.0% | 0 |
+
+Charging is the bottleneck: a robot spends about as long on the dock as it drives. No robot ever ran flat.
+
+**Live chaos**: 10 simulated robots, 200 tasks through the real backend (PostgreSQL + Redis), with 20 robots failing
+mid-task. Half report the breakdown (`POST /robots/{id}/offline`); the other half go silent for longer than their
+2-second lease. Working robots send heartbeats listing the tasks they have.
+
+| | Result |
+|---|---|
+| Tasks completed | **200 / 200**, lost 0, done twice 0 |
+| Reported breakdown → another robot has the task | median **0.05 s**, max 0.11 s |
+| Silent robot → another robot has the task | median **1.5 s**, max 1.6 s (lease runs out + sweep every 0.5 s) |
+| Queue afterwards | empty; every robot back online |
+
+This run found a bug too: a silent robot came back after its repair and kept sending heartbeats, which renewed the
+lease on a task it had forgotten (silent recovery was 8 s instead of about 2 s). Heartbeats now list the tasks the
+robot really has, and any other task recorded against it goes straight back to the queue.
 
 ### Fleet benchmarks
 
@@ -300,8 +355,8 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 | **1. Warehouse + A\*** | 50 × 50 grid with racks, pick faces, packing and charging stations; A\* routing around obstacles | ✅ Done |
 | **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
 | **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking; fleet driven through the live backend; scaling and allocation benchmarks | ✅ Done |
-| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | In progress: simulation ✅ · API ✅ · recovery benchmark next |
-| **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Planned |
+| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice; recovery benchmarks | ✅ Done |
+| **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Next: monitoring |
 
 ## Run it
 
