@@ -20,13 +20,18 @@ Each tick:
 Deadlock: two robots can each wait for the other's cell (R6 is on packing station P1 and needs the pick face R4
 stands on; R4 needs P1). A robot whose plan keeps failing while it stands on a cell another robot is heading for
 steps aside to the nearest free holding cell, then resumes its trip. That breaks every such cycle.
+
+Changes to the floor (an aisle blocked or cleared): every robot's future bookings are dropped and each robot is
+parked where it stands; then robots re-plan one by one around the robots still parked. Until a robot gets a new
+route it stays where it is, which everyone else planned around, so the bookings stay consistent at every tick.
 """
 from collections import deque
+import copy
 import random
 import time
 from dataclasses import dataclass, field
 
-from roboflow.grid import Cell, Warehouse
+from roboflow.grid import Cell, LayoutError, Warehouse
 from roboflow.traffic import DistanceCache, Reservations, plan
 
 PICK_TICKS = 2
@@ -80,7 +85,9 @@ class Fleet:
             raise ValueError(f"{robots} robots but only {len(wh.chargers)} chargers")
         if allocation not in ("nearest", "first_free", "external"):
             raise ValueError("allocation must be 'nearest', 'first_free' or 'external'")
-        self.wh, self.allocation = wh, allocation
+        self.wh = copy.copy(wh)                         # own copy: blocking an aisle mustn't change the caller's map
+        self.wh.obstacles = set(wh.obstacles)
+        self.allocation = allocation
         self.res, self.dist = Reservations(), DistanceCache(wh)
         self.t = 0
         self.robots = [Robot(f"R{i + 1}", c, c) for i, c in enumerate(list(wh.chargers.values())[:robots])]
@@ -91,6 +98,7 @@ class Fleet:
         self.plan_failures = 0
         self.step_asides = 0
         self.plan_ms: list[float] = []
+        self.replans = 0
         self._next_id = 1
 
     # ---------------------------------------------------------------- input
@@ -115,6 +123,44 @@ class Fleet:
         robot.task, robot.phase = task, "to_pick"
         self._go(robot, task.pick)
         return task
+
+    # ---------------------------------------------------------------- changes to the floor
+    def block(self, cell: Cell) -> None:
+        """An aisle cell becomes impassable (a dropped box, a spill). Robots route around it from the next tick."""
+        if any(r.pos == cell for r in self.robots):
+            raise ValueError(f"a robot is standing on {cell}")
+        self.wh.block(cell)                             # raises for racks, walls, stations and chargers
+        tasks = self.pending + [r.task for r in self.robots if r.task]
+        try:
+            moved = {t.task_id: self.wh.pick_face(t.rack) for t in tasks if t.pick == cell}
+        except LayoutError:
+            self.wh.unblock(cell)
+            raise
+        for task in tasks:                              # tasks picking from that cell use the rack's other side
+            if task.task_id in moved:
+                task.pick = moved[task.task_id]
+        for r in self.robots:
+            if r.task and r.phase == "to_pick" and r.target == cell:
+                r.target = r.task.pick
+            if r.target == cell and r.resume_target is not None:     # was stepping aside onto it: just go on
+                r.target, r.resume_target = r.resume_target, None
+        self._replan_all()
+
+    def unblock(self, cell: Cell) -> None:
+        self.wh.unblock(cell)
+        self._replan_all()                              # shorter routes may be possible again
+
+    def _replan_all(self) -> None:
+        """Drop every future booking, park everyone where they stand, and let robots re-plan in priority order."""
+        self.dist = DistanceCache(self.wh)              # distances changed with the floor
+        self.replans += 1
+        for r in self.robots:
+            self.res.release(r.robot_id, self.t + 1)
+            self.res.park(r.robot_id, r.pos, self.t)
+            was_moving = r.needs_route or r.route_start + len(r.route) - 1 > self.t
+            r.route, r.route_start = [r.pos], self.t
+            if r.target is not None and (was_moving or r.pos != r.target):
+                r.needs_route, r.retry_at = True, self.t
 
     # ---------------------------------------------------------------- one tick
     def step(self) -> None:
@@ -264,7 +310,7 @@ class Fleet:
             "mean_wait_for_robot": round(sum(t.assigned - t.created for t in done) / n, 1),
             "travel_efficiency": round(ideal / max(actual, 1), 3),   # shortest possible travel / actual travel
             "moves": sum(r.moves for r in self.robots), "waits": sum(r.waits for r in self.robots),
-            "plan_retries": self.plan_failures, "step_asides": self.step_asides,
+            "plan_retries": self.plan_failures, "step_asides": self.step_asides, "replans": self.replans,
             "plan_ms_p95": round(sorted(self.plan_ms)[int(len(self.plan_ms) * 0.95)], 2) if self.plan_ms else 0.0,
         }
 
