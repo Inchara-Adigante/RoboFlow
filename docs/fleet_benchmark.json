@@ -37,6 +37,44 @@
       "speedup_vs_1_robot": 7.11
     }
   ],
+  "routing_under_traffic": [
+    {
+      "robots": 1,
+      "plan_ms_p50": 0.22,
+      "plan_ms_p95": 0.49,
+      "plans_per_task": 2.0,
+      "failed_plans_per_task": 0.0,
+      "waits_per_task": 0.0,
+      "travel_efficiency": 1.0
+    },
+    {
+      "robots": 2,
+      "plan_ms_p50": 0.211,
+      "plan_ms_p95": 1.12,
+      "plans_per_task": 2.58,
+      "failed_plans_per_task": 0.58,
+      "waits_per_task": 0.1,
+      "travel_efficiency": 0.973
+    },
+    {
+      "robots": 5,
+      "plan_ms_p50": 0.002,
+      "plan_ms_p95": 2.28,
+      "plans_per_task": 4.78,
+      "failed_plans_per_task": 2.76,
+      "waits_per_task": 0.4,
+      "travel_efficiency": 0.876
+    },
+    {
+      "robots": 10,
+      "plan_ms_p50": 0.001,
+      "plan_ms_p95": 0.52,
+      "plans_per_task": 9.2,
+      "failed_plans_per_task": 7.16,
+      "waits_per_task": 0.4,
+      "travel_efficiency": 0.713
+    }
+  ],
   "allocation": [
     {
       "new_task_every_ticks": 24,
@@ -79,8 +117,8 @@
     "robots": 10,
     "tasks": 200,
     "simulated_ticks": 2451,
-    "wall_seconds": 1.95,
-    "tasks_per_second_wall": 102.5,
+    "wall_seconds": 3.05,
+    "tasks_per_second_wall": 65.6,
     "api_calls": 632,
     "tasks_per_100_ticks": 8.16,
     "travel_efficiency": 0.725,

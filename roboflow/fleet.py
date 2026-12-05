@@ -438,6 +438,8 @@ class Fleet:
             if self.recovery_ticks else 0.0,
             "flat_batteries": sum(1 for _, _, why in self.breakdowns if why == "battery flat"),
             "lowest_battery": round(min(r.lowest_battery for r in self.robots), 1),
+            "plans": len(self.plan_ms),
+            "plan_ms_p50": round(sorted(self.plan_ms)[len(self.plan_ms) // 2], 3) if self.plan_ms else 0.0,
             "plan_ms_p95": round(sorted(self.plan_ms)[int(len(self.plan_ms) * 0.95)], 2) if self.plan_ms else 0.0,
         }
 

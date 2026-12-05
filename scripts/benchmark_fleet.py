@@ -1,7 +1,8 @@
 """
 Fleet benchmarks on the 50 x 50 warehouse. Writes docs/fleet_benchmark.json.
 
-    1. scaling      200 tasks queued at once, 1 / 2 / 5 / 10 robots (mean of 3 seeds)
+    1. scaling      200 tasks queued at once, 1 / 2 / 5 / 10 robots (mean of 3 seeds); the same runs also give
+                    routing under traffic: planning time, failed plans and waiting as the floor gets busier
     2. allocation   tasks arriving over time, nearest free robot vs. longest-free robot (mean of 3 seeds)
     3. live         10 simulated robots doing 200 tasks through the real backend: tasks created with POST /tasks,
                     claimed from the Redis queue with POST /robots/{id}/claim, reported with POST /tasks/{id}/complete
@@ -32,6 +33,9 @@ def mean_stats(runs: list[dict]) -> dict:
     return {k: round(statistics.mean(r[k] for r in runs), 3 if k == "travel_efficiency" else 2) for k in keys}
 
 
+ROUTING: list[dict] = []
+
+
 def scaling() -> list[dict]:
     rows = []
     for robots in (1, 2, 5, 10):
@@ -44,6 +48,15 @@ def scaling() -> list[dict]:
             runs.append(f.stats())
         rows.append({"robots": robots, **mean_stats(runs)})
         print(f"scaling  {robots:>2} robots: {rows[-1]}", flush=True)
+        ROUTING.append({
+            "robots": robots,
+            "plan_ms_p50": round(statistics.mean(r["plan_ms_p50"] for r in runs), 3),
+            "plan_ms_p95": round(statistics.mean(r["plan_ms_p95"] for r in runs), 2),
+            "plans_per_task": round(statistics.mean(r["plans"] / r["tasks"] for r in runs), 2),
+            "failed_plans_per_task": round(statistics.mean(r["plan_retries"] / r["tasks"] for r in runs), 2),
+            "waits_per_task": round(statistics.mean(r["waits"] / r["tasks"] for r in runs), 1),
+            "travel_efficiency": round(statistics.mean(r["travel_efficiency"] for r in runs), 3)})
+        print(f"routing  {robots:>2} robots: {ROUTING[-1]}", flush=True)
     base = rows[0]["tasks_per_100_ticks"]
     for r in rows:
         r["speedup_vs_1_robot"] = round(r["tasks_per_100_ticks"] / base, 2)
@@ -118,7 +131,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--skip-live", action="store_true", help="only the simulation benchmarks (no PostgreSQL/Redis)")
     args = ap.parse_args()
-    results = {"scaling": scaling(), "allocation": allocation()}
+    results = {"scaling": scaling()}
+    results["routing_under_traffic"] = ROUTING
+    results["allocation"] = allocation()
     if not args.skip_live:
         results["live"] = live()
     (ROOT / "docs" / "fleet_benchmark.json").write_text(json.dumps(results, indent=2) + "\n")
