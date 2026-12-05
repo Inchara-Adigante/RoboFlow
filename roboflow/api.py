@@ -7,16 +7,18 @@ The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/warehouse_50x5
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST
 from psycopg.rows import dict_row
 import redis
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
-from roboflow import store
+from roboflow import metrics, store
 from roboflow.grid import Warehouse
 from roboflow.pathfinding import astar
 from roboflow.queue import TaskQueue
@@ -41,7 +43,10 @@ async def lifespan(app: FastAPI):
     stop = threading.Event()
     sweeper = threading.Thread(target=requeue_loop, args=(app, stop), name="lease-sweeper", daemon=True)
     sweeper.start()
+    collector = metrics.StateCollector(app)
+    metrics.REGISTRY.register(collector)
     yield
+    metrics.REGISTRY.unregister(collector)
     stop.set()
     sweeper.join(timeout=5)
     app.state.pool.close()
@@ -53,6 +58,7 @@ def sweep_expired(app: FastAPI) -> list[int]:
     if ids:
         with app.state.pool.connection() as con:
             store.return_to_queue(con, ids, "lease expired: robot stopped responding")
+        metrics.REQUEUED.labels("lease_expired").inc(len(ids))
         log.info("requeued %d task(s) from silent robots: %s", len(ids), ids)
     return ids
 
@@ -67,6 +73,16 @@ def requeue_loop(app: FastAPI, stop: threading.Event) -> None:
 
 app = FastAPI(title="RoboFlow", version="0.2.0", lifespan=lifespan,
               description="Intelligent warehouse robot simulator: routing, scheduling and recovery.")
+
+
+@app.middleware("http")
+async def count_requests(request: Request, call_next):
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    route = getattr(request.scope.get("route"), "path", "unmatched")     # /tasks/{task_id}, not /tasks/42
+    metrics.LATENCY.labels(route).observe(time.perf_counter() - t0)
+    metrics.REQUESTS.labels(request.method, route, str(response.status_code)).inc()
+    return response
 
 
 def get_pool(request: Request) -> ConnectionPool:
@@ -234,12 +250,14 @@ def claim_task(robot_id: str, lease_seconds: float = Query(30, gt=0, le=600), po
 def complete_task(task_id: int, report: RobotReport, pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
     with pool.connection() as con:
         try:
-            store.complete_task(con, task_id, report.robot_id)
+            seconds = store.complete_task(con, task_id, report.robot_id)
         except store.NotFound as e:
             raise HTTPException(404, str(e)) from e
         except store.Conflict as e:
             raise HTTPException(409, str(e)) from e
         queue.ack(task_id)
+        metrics.FINISHED.labels("completed").inc()
+        metrics.TASK_SECONDS.observe(seconds)
         return store.get_task(con, task_id)
 
 
@@ -255,8 +273,10 @@ def fail_task(task_id: int, report: RobotReport, pool=Depends(get_pool), queue=D
             raise HTTPException(409, str(e)) from e
         if retry:
             queue.release(task_id, priority)
+            metrics.REQUEUED.labels("robot_failed").inc()
         else:
             queue.ack(task_id)
+            metrics.FINISHED.labels("failed").inc()
         return store.get_task(con, task_id)
 
 
@@ -279,7 +299,12 @@ def heartbeat(robot_id: str, beat: Heartbeat, pool=Depends(get_pool), queue=Depe
         if beat.task_ids is not None:                     # the robot forgot these: don't wait for their leases
             for task_id in sorted(set(held) - set(beat.task_ids)):
                 retried, priority = store.fail_task(con, task_id, robot_id, "robot no longer has it (restarted?)")
-                queue.release(task_id, priority) if retried else queue.ack(task_id)
+                if retried:
+                    queue.release(task_id, priority)
+                    metrics.REQUEUED.labels("forgotten").inc()
+                else:
+                    queue.ack(task_id)
+                    metrics.FINISHED.labels("failed").inc()
                 dropped.append(task_id)
             held = [t for t in held if t in beat.task_ids]
     extended = [t for t in held if queue.extend(t, robot_id, beat.lease_seconds)]
@@ -297,8 +322,10 @@ def robot_offline(robot_id: str, report: Breakdown, pool=Depends(get_pool), queu
         for task_id, retried, priority in results:
             if retried:
                 queue.release(task_id, priority)
+                metrics.REQUEUED.labels("robot_offline").inc()
             else:
                 queue.ack(task_id)
+                metrics.FINISHED.labels("failed").inc()
         robot = next(r for r in store.list_robots(con) if r["robot_id"] == robot_id)
     return {**robot, "requeued": [t for t, retried, _ in results if retried],
             "gave_up": [t for t, retried, _ in results if not retried]}
@@ -316,6 +343,12 @@ def requeue_expired(request: Request) -> dict:
     """Sweep now. The API also sweeps by itself every ROBOFLOW_REQUEUE_EVERY seconds (default 5)."""
     ids = sweep_expired(request.app)
     return {"requeued": len(ids), "task_ids": ids}
+
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics() -> Response:
+    """Prometheus metrics: requests, latency, task outcomes and requeues, plus live task, queue and robot gauges."""
+    return Response(metrics.render(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/queue")

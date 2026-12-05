@@ -88,13 +88,17 @@ def _owned_open_task(con, task_id: int, robot_id: str) -> dict:
     return row
 
 
-def complete_task(con, task_id: int, robot_id: str) -> None:
+def complete_task(con, task_id: int, robot_id: str) -> float:
+    """Mark the task done; returns the seconds since this robot claimed it."""
     with con.transaction():
         _owned_open_task(con, task_id, robot_id)
         con.execute("UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() "
                     "WHERE task_id = %s", (task_id,))
         con.execute("INSERT INTO task_events (task_id, status, robot_id) VALUES (%s, 'completed', %s)",
                     (task_id, robot_id))
+        return con.execute("""SELECT extract(epoch FROM clock_timestamp() - max(happened_at))::float AS s
+                                FROM task_events WHERE task_id = %s AND status = 'assigned'""",
+                           (task_id,)).fetchone()["s"] or 0.0
 
 
 def fail_task(con, task_id: int, robot_id: str, reason: str) -> tuple[bool, int]:
