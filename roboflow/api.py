@@ -29,6 +29,7 @@ warehouse = Warehouse.from_file(LAYOUT)
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql:///roboflow")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 REQUEUE_EVERY = float(os.getenv("ROBOFLOW_REQUEUE_EVERY", "5"))     # seconds between lease-expiry sweeps
+SILENT_AFTER = float(os.getenv("ROBOFLOW_SILENT_AFTER", "30"))       # an active robot unheard this long is "silent"
 log = logging.getLogger("roboflow")
 
 
@@ -349,6 +350,19 @@ def requeue_expired(request: Request) -> dict:
 def prometheus_metrics() -> Response:
     """Prometheus metrics: requests, latency, task outcomes and requeues, plus live task, queue and robot gauges."""
     return Response(metrics.render(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.get("/stats")
+def stats(pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
+    """Live summary for the monitor page: throughput over the last 2 minutes, task times, queue and fleet state."""
+    with pool.connection() as con:
+        recent = store.recent_stats(con)
+        robots = store.list_robots(con)
+        counts = store.status_counts(con)
+    return {**recent, "tasks": counts, "queue": queue.depth(),
+            "robots": {"active": sum(r["status"] == "active" and r["seconds_since_seen"] <= SILENT_AFTER for r in robots),
+                       "silent": sum(r["status"] == "active" and r["seconds_since_seen"] > SILENT_AFTER for r in robots),
+                       "offline": sum(r["status"] == "offline" for r in robots)}}
 
 
 @app.get("/queue")

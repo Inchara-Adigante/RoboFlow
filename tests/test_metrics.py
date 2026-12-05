@@ -72,3 +72,21 @@ def test_requests_are_counted_by_route_template_not_url(fresh, api):
     assert value(m, r'roboflow_http_requests_total\{method="GET",route="/tasks/\{task_id\}",status="404"\}') >= 1
     assert not any("/tasks/999999" in k for k in m)
     assert value(m, r'roboflow_http_request_duration_seconds_count\{route="/tasks/\{task_id\}"\}') >= 4
+
+
+def test_stats_summarise_the_last_minutes(fresh, api):
+    before = api.get("/stats").json()
+    for _ in range(3):
+        task(api, priority=1)
+    for robot in ("R11", "R12"):
+        got = claim(api, robot).json()
+        api.post(f"/tasks/{got['task_id']}/complete", json={"robot_id": robot})
+    api.post("/robots/R13/offline", json={})
+    s = api.get("/stats").json()
+    assert s["bucket_seconds"] == 5 and len(s["completed_per_bucket"]) == 24
+    assert s["completed_per_bucket"][-1] - before["completed_per_bucket"][-1] >= 2 or \
+        sum(s["completed_per_bucket"][-2:]) - sum(before["completed_per_bucket"][-2:]) >= 2   # bucket edge
+    assert s["last_minute"]["completed"] - before["last_minute"]["completed"] == 2
+    assert 0 <= s["task_seconds_last_5_min"]["p50"] <= s["task_seconds_last_5_min"]["p95"] < 5
+    assert s["robots"]["offline"] >= 1 and s["robots"]["active"] >= 2
+    assert s["queue"]["ready"] >= 1
