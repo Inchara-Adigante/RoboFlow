@@ -102,7 +102,7 @@ def test_breakdowns_are_reproducible():
     b = busy_fleet(tasks=40, breakdown_rate=0.005, seed=2)
     a.run_until_done()
     b.run_until_done()
-    timing = {"plan_ms_p95"}                                       # wall-clock, the only thing allowed to differ
+    timing = {"plan_ms_p50", "plan_ms_p95"}                        # wall-clock: the only things allowed to differ
     assert a.breakdowns and a.breakdowns == b.breakdowns
     assert {k: v for k, v in a.stats().items() if k not in timing} == {k: v for k, v in b.stats().items() if k not in timing}
 
