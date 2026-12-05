@@ -86,6 +86,27 @@ The simulation also found two real bugs:
   where it will really be. A 40-run stress test (5 and 10 robots, both allocation strategies, batch and streaming
   arrivals) finishes with 0 collisions and 0 gridlocks.
 
+### Failure recovery
+
+Things go wrong on a warehouse floor. The simulation handles three kinds of failure, and in every case each task is
+still done **exactly once** and no two robots ever meet:
+
+| Failure | What happens |
+|---|---|
+| **Breakdown** (`fleet.break_down("R4")`, or random with `breakdown_rate`) | The robot stops where it is and becomes an obstacle until repaired. Its task goes to the **front** of the queue (a bin it was carrying goes back to the rack) and the next free robot does it from the start. With tasks from the API, the task is handed back so the robot can report `POST /tasks/{id}/fail`. |
+| **Blocked aisle** (`fleet.block(cell)`) | Every robot re-plans from where it stands. Tasks whose pick face is blocked switch to the rack's other side; a robot stepping aside onto it continues its trip instead. |
+| **Low battery** (`Fleet(battery=Battery())`) | Moves use charge and robots charge while idle on their dock. A robot only gets a task if it can drive there, deliver and get home with a 1.5× margin and keep a 10% reserve; trips longer than one charge are refused. A battery that still runs flat counts as a breakdown, and the robot is recharged during the repair. |
+
+**Re-planning safely.** When the floor changes mid-route, the robots' old bookings may cross the new obstacle. Every
+robot's future bookings are dropped, every robot is parked where it stands, and robots re-plan one at a time around
+the ones still parked. A robot that finds no route stays parked, which is exactly what everyone after it planned
+around, so the bookings are consistent at every tick.
+
+Tested (`tests/test_recovery.py`): a robot breaks down while carrying a bin, sits still for 80 ticks while everyone
+drives around it, and another robot delivers the bin; 120 tasks with random breakdowns (more than 10) are each done
+once; a cell blocked right in front of a moving robot is never entered; with small batteries the fleet is slower
+(4.65 vs 7.65 tasks per 100 ticks) but no robot runs flat (lowest charge 18.6%).
+
 ### Fleet benchmarks
 
 `python scripts/benchmark_fleet.py` (raw numbers in [docs/fleet_benchmark.json](docs/fleet_benchmark.json)):
@@ -272,7 +293,7 @@ target 0) with the simulated robots of stages 3–4, and routing efficiency unde
 | **1. Warehouse + A\*** | 50 × 50 grid with racks, pick faces, packing and charging stations; A\* routing around obstacles | ✅ Done |
 | **2. Task backend** | REST API for tasks, Redis leased queue, PostgreSQL persistence, readiness, automatic recovery of silent robots' tasks, load test with 100 concurrent clients | ✅ Done |
 | **3. Robots + allocation** | 10 concurrent simulated robots; dynamic allocation to the nearest free robot; space-time reservations so robots never collide; deadlock breaking; fleet driven through the live backend; scaling and allocation benchmarks | ✅ Done |
-| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | Next |
+| **4. Failure recovery** | Breakdowns, low battery and blocked aisles; tasks retried by another robot, never lost or done twice | In progress: simulation ✅ |
 | **5. Benchmarks + monitoring** | Recovery and routing-under-traffic benchmarks, robots 1 → 10 scaling, live metrics | Planned |
 
 ## Run it
