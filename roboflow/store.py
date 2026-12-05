@@ -135,3 +135,48 @@ def waiting_tasks(con) -> list[tuple[int, int, int]]:
     return [(r["task_id"], r["priority"], r["ms"]) for r in con.execute(
         "SELECT task_id, priority, (extract(epoch FROM created_at) * 1000)::bigint AS ms "
         "FROM tasks WHERE status = 'queued'")]
+
+
+# ---------------------------------------------------------------- robots
+ROBOT_COLUMNS = "robot_id, status::text AS status, battery::float AS battery, last_seen, offline_since, offline_reason, breakdowns"
+
+
+def touch_robot(con, robot_id: str, battery: float | None = None) -> dict:
+    """Record that a robot was heard from (registering it on first contact); keeps its last battery if none given."""
+    return con.execute(f"""
+        INSERT INTO robots (robot_id, battery) VALUES (%s, %s)
+        ON CONFLICT (robot_id) DO UPDATE SET last_seen = now(), battery = coalesce(EXCLUDED.battery, robots.battery)
+        RETURNING {ROBOT_COLUMNS}""", (robot_id, battery)).fetchone()
+
+
+def open_tasks_of(con, robot_id: str) -> list[int]:
+    return [r["task_id"] for r in con.execute(
+        "SELECT task_id FROM tasks WHERE robot_id = %s AND status IN ('assigned', 'in_progress') ORDER BY task_id",
+        (robot_id,))]
+
+
+def robot_offline(con, robot_id: str, reason: str) -> list[tuple[int, bool, int]]:
+    """The robot broke down. It gets no more work; each task it held counts a failed attempt and is retried by
+    another robot (or given up after MAX_ATTEMPTS). Returns (task_id, retried, priority) per task."""
+    with con.transaction():
+        touch_robot(con, robot_id)
+        con.execute("""UPDATE robots SET status = 'offline', offline_since = coalesce(offline_since, now()),
+                              offline_reason = %s, breakdowns = breakdowns + (status = 'active')::int
+                        WHERE robot_id = %s""", (reason, robot_id))
+        return [(task_id, *fail_task(con, task_id, robot_id, f"robot offline: {reason}"))
+                for task_id in open_tasks_of(con, robot_id)]
+
+
+def robot_online(con, robot_id: str) -> dict:
+    with con.transaction():
+        touch_robot(con, robot_id)
+        return con.execute(f"""UPDATE robots SET status = 'active', offline_since = NULL, offline_reason = NULL
+                                WHERE robot_id = %s RETURNING {ROBOT_COLUMNS}""", (robot_id,)).fetchone()
+
+
+def list_robots(con) -> list[dict]:
+    return con.execute(f"""
+        SELECT {ROBOT_COLUMNS}, round(extract(epoch FROM now() - last_seen)::numeric, 1)::float AS seconds_since_seen,
+               (SELECT count(*) FROM tasks t WHERE t.robot_id = r.robot_id
+                                             AND t.status IN ('assigned', 'in_progress')) AS open_tasks
+          FROM robots r ORDER BY length(robot_id), robot_id""").fetchall()
