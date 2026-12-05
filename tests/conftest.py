@@ -38,5 +38,5 @@ def fresh(database):
     import psycopg
     import redis
     with psycopg.connect(database) as con:
-        con.execute("TRUNCATE tasks RESTART IDENTITY CASCADE")
+        con.execute("TRUNCATE tasks, robots RESTART IDENTITY CASCADE")
     redis.Redis.from_url(REDIS_TEST).flushdb()
