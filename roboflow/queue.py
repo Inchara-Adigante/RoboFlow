@@ -7,7 +7,8 @@ Redis task queue with leases (the pattern behind SQS visibility timeouts).
     roboflow:priority    hash task id -> priority (so a requeued task returns to the front of its own priority)
 
 claim() moves the best ready task to `leased` in one Lua script, so two robots can never claim the same task.
-A robot that finishes calls ack(); one that disappears simply lets its lease run out, and requeue_expired() puts
+A robot that finishes calls ack(); a robot on a long trip extends its leases with heartbeats (extend()); one that
+disappears simply lets its lease run out, and requeue_expired() puts
 the task back at the front of its priority. PostgreSQL stays the source of truth: if Redis is wiped, rebuild()
 re-queues every task the database says is still waiting.
 """
@@ -38,6 +39,11 @@ end
 return ids
 """
 
+EXTEND = """
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end
+return redis.call('ZADD', KEYS[1], 'XX', 'CH', ARGV[3], ARGV[1]) + 1
+"""
+
 
 def score(priority: int, created_ms: int) -> int:
     return priority * PRIORITY_WEIGHT + created_ms
@@ -48,6 +54,7 @@ class TaskQueue:
         self.r = client
         self._claim = client.register_script(CLAIM)
         self._requeue = client.register_script(REQUEUE_EXPIRED)
+        self._extend = client.register_script(EXTEND)
 
     @classmethod
     def from_url(cls, url: str) -> "TaskQueue":
@@ -65,6 +72,10 @@ class TaskQueue:
 
     def owner(self, task_id: int) -> str | None:
         return self.r.hget(OWNER, str(task_id))
+
+    def extend(self, task_id: int, robot_id: str, lease_seconds: float) -> bool:
+        """Push the lease deadline out, only if this robot still holds the task (it may already have expired)."""
+        return bool(self._extend(keys=[LEASED, OWNER], args=[str(task_id), robot_id, time.time() + lease_seconds]))
 
     def ack(self, task_id: int) -> None:
         """The task is finished (or abandoned for good): forget it."""
