@@ -170,6 +170,9 @@ class Fleet:
         if any(r.pos == cell for r in self.robots):
             raise ValueError(f"a robot is standing on {cell}")
         self.wh.block(cell)                             # raises for racks, walls, stations and chargers
+        if not self._connected():
+            self.wh.unblock(cell)
+            raise LayoutError(f"blocking {cell} would cut off part of the floor")
         tasks = self.pending + [r.task for r in self.robots if r.task]
         try:
             moved = {t.task_id: self.wh.pick_face(t.rack) for t in tasks if t.pick == cell}
@@ -185,6 +188,17 @@ class Fleet:
             if r.target == cell and r.resume_target is not None:     # was stepping aside onto it: just go on
                 r.target, r.resume_target = r.resume_target, None
         self._replan_all()
+
+    def _connected(self) -> bool:
+        """Every free cell can still reach every other one (no robot, rack face or station walled in)."""
+        free = self.wh.free_cells()
+        seen, queue = {free[0]}, deque([free[0]])
+        while queue:
+            for nxt in self.wh.neighbors(queue.popleft()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        return len(seen) == len(free)
 
     def unblock(self, cell: Cell) -> None:
         self.wh.unblock(cell)

@@ -164,3 +164,13 @@ def test_a_flat_battery_is_a_breakdown_and_the_robot_is_recharged_during_repair(
     assert f.breakdowns[-1][1:] == ("R1", "battery flat")
     f.run_until_done()
     assert done_once(f, 10) and f.robots[0].battery > 50
+
+
+def test_blocking_a_cell_that_would_wall_off_part_of_the_floor_is_refused():
+    # Found by the recovery benchmark: random blocks closed both ends of a short aisle, so its racks could never be
+    # picked and robots waited for them forever. Column 12 between the cross aisles at rows 8 and 15:
+    f = Fleet(WH, robots=2)
+    f.block((9, 12))                                    # one end: fine, the aisle is still open at the other
+    with pytest.raises(LayoutError, match="cut off"):
+        f.block((14, 12))                               # both ends: rows 10-13 would be walled in
+    assert f.wh.obstacles == {(9, 12)}
