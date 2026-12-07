@@ -135,3 +135,53 @@ def waiting_tasks(con) -> list[tuple[int, int, int]]:
     return [(r["task_id"], r["priority"], r["ms"]) for r in con.execute(
         "SELECT task_id, priority, (extract(epoch FROM created_at) * 1000)::bigint AS ms "
         "FROM tasks WHERE status = 'queued'")]
+
+
+# ---------------------------------------------------------------- live metrics (GET /metrics, /dashboard)
+def event_totals(con) -> dict[str, int]:
+    """Every status change ever recorded, by status: monotonic counters that survive API restarts."""
+    return {r["status"]: r["n"] for r in con.execute("SELECT status::text, count(*) AS n FROM task_events GROUP BY 1")}
+
+
+def activity(con, seconds: float = 60) -> dict:
+    """What happened in the last `seconds`: events by kind, and how long tasks waited and took."""
+    since = "now() - make_interval(secs => %(s)s)"
+    counts = con.execute(f"""
+        SELECT CASE WHEN status = 'queued' AND detail LIKE 'lease expired%%' THEN 'requeued_silent_robot'
+                    WHEN status = 'queued' AND detail LIKE 'retry%%' THEN 'requeued_after_failure'
+                    WHEN status = 'queued' THEN 'created'
+                    ELSE status::text END AS kind, count(*) AS n
+          FROM task_events WHERE happened_at > {since} GROUP BY 1""", {"s": seconds}).fetchall()
+    # Wait: from the task (re)entering the queue to a robot claiming it. Cycle: from that claim to completion.
+    waits = con.execute(f"""
+        SELECT extract(epoch FROM e.happened_at - prev.happened_at) AS s
+          FROM task_events e
+          CROSS JOIN LATERAL (SELECT happened_at FROM task_events p
+                               WHERE p.task_id = e.task_id AND p.happened_at < e.happened_at AND p.status = 'queued'
+                               ORDER BY p.happened_at DESC LIMIT 1) prev
+         WHERE e.status = 'assigned' AND e.happened_at > {since}""", {"s": seconds}).fetchall()
+    cycles = con.execute(f"""
+        SELECT extract(epoch FROM e.happened_at - prev.happened_at) AS s
+          FROM task_events e
+          CROSS JOIN LATERAL (SELECT happened_at FROM task_events p
+                               WHERE p.task_id = e.task_id AND p.happened_at < e.happened_at AND p.status = 'assigned'
+                               ORDER BY p.happened_at DESC LIMIT 1) prev
+         WHERE e.status = 'completed' AND e.happened_at > {since}""", {"s": seconds}).fetchall()
+    return {"window_seconds": seconds, "events": {r["kind"]: r["n"] for r in counts},
+            "wait_seconds": _quantiles([float(r["s"]) for r in waits]),
+            "cycle_seconds": _quantiles([float(r["s"]) for r in cycles])}
+
+
+def recent_events(con, limit: int = 20) -> list[dict]:
+    return con.execute("""
+        SELECT e.task_id, e.status::text AS status, e.robot_id, e.detail, e.happened_at, t.rack, t.destination
+          FROM task_events e JOIN tasks t USING (task_id)
+         ORDER BY e.happened_at DESC LIMIT %s""", (limit,)).fetchall()
+
+
+def _quantiles(xs: list[float]) -> dict:
+    if not xs:
+        return {"n": 0, "p50": None, "p95": None, "max": None}
+    xs.sort()
+    return {"n": len(xs), "p50": round(xs[len(xs) // 2], 3), "p95": round(xs[min(int(len(xs) * 0.95), len(xs) - 1)], 3),
+            "max": round(xs[-1], 3)}

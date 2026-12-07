@@ -2,6 +2,7 @@
 RoboFlow API.
 
 Run:  uvicorn roboflow.api:app --reload      then open http://localhost:8000/docs
+Live monitoring: http://localhost:8000/dashboard, and GET /metrics for Prometheus (see roboflow/metrics.py).
 The warehouse layout comes from ROBOFLOW_LAYOUT (default: layouts/warehouse_50x50.txt, sized for 10 robots).
 """
 import logging
@@ -12,12 +13,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from psycopg.rows import dict_row
 import redis
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 
-from roboflow import store
+from roboflow import metrics, store
 from roboflow.grid import Warehouse
 from roboflow.pathfinding import astar
 from roboflow.queue import TaskQueue
@@ -29,6 +31,8 @@ DATABASE_URL = os.getenv("DATABASE_URL", "postgresql:///roboflow")
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 REQUEUE_EVERY = float(os.getenv("ROBOFLOW_REQUEUE_EVERY", "5"))     # seconds between lease-expiry sweeps
 log = logging.getLogger("roboflow")
+http_metrics = metrics.Http()
+DASHBOARD = Path(__file__).resolve().parent / "static" / "dashboard.html"
 
 
 @asynccontextmanager
@@ -60,10 +64,12 @@ def sweep_expired(app: FastAPI) -> list[int]:
     now = time.time()
     ids = queue.expired(now)
     if not ids:
+        http_metrics.swept(0)
         return []
     with app.state.pool.connection() as con:
         store.return_to_queue(con, ids, "lease expired: robot stopped responding")
     ids = queue.requeue(ids, now)
+    http_metrics.swept(len(ids))
     log.info("requeued %d task(s) from silent robots: %s", len(ids), ids)
     return ids
 
@@ -76,8 +82,9 @@ def requeue_loop(app: FastAPI, stop: threading.Event) -> None:
             log.exception("lease sweep failed; retrying next round")
 
 
-app = FastAPI(title="RoboFlow", version="0.3.0", lifespan=lifespan,
-              description="Intelligent warehouse robot simulator: routing, scheduling and recovery.")
+app = FastAPI(title="RoboFlow", version="0.4.0", lifespan=lifespan,
+              description="Intelligent warehouse robot simulator: routing, scheduling, recovery and monitoring.")
+app.add_middleware(metrics.Middleware, http=http_metrics)
 
 
 def get_pool(request: Request) -> ConnectionPool:
@@ -281,3 +288,37 @@ def requeue_expired(request: Request) -> dict:
 def queue_status(pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
     with pool.connection() as con:
         return {"redis": queue.depth(), "tasks": store.status_counts(con)}
+
+
+# ---------------------------------------------------------------- monitoring
+@app.get("/metrics", response_class=PlainTextResponse)
+def prometheus_metrics(pool=Depends(get_pool), queue=Depends(get_queue)) -> PlainTextResponse:
+    """Prometheus text format: tasks and queue (read from PostgreSQL and Redis now), plus request metrics."""
+    with pool.connection() as con:
+        tasks, totals, recent = store.status_counts(con), store.event_totals(con), store.activity(con, 300)
+    return PlainTextResponse(metrics.render(tasks, totals, queue.snapshot(), recent, http_metrics),
+                             media_type="text/plain; version=0.0.4")
+
+
+ROBOT_ROUTES = {"/robots/{robot_id}/claim", "/tasks/{task_id}/heartbeat", "/tasks/{task_id}/complete",
+                "/tasks/{task_id}/fail"}
+
+
+@app.get("/metrics/summary")
+def metrics_summary(window: float = Query(60, gt=0, le=3600), pool=Depends(get_pool), queue=Depends(get_queue)) -> dict:
+    """What the dashboard shows: tasks by state, the queue, robots working, and the last `window` seconds."""
+    with pool.connection() as con:
+        tasks, recent, events = store.status_counts(con), store.activity(con, window), store.recent_events(con, 15)
+    q = queue.snapshot()
+    p95 = http_metrics.latency_quantile(0.95, ROBOT_ROUTES)
+    return {"at": time.time(), "tasks": {s: tasks.get(s, 0) for s in metrics.STATUSES},
+            "queue": {k: q[k] for k in ("ready", "leased", "expired_not_swept")},
+            "robots_working": sorted(set(q["holders"].values())),
+            "recent": recent, "robot_call_p95_ms": None if p95 is None else round(p95 * 1000, 1),
+            "events": events}
+
+
+@app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
+def dashboard() -> HTMLResponse:
+    """A live page: tasks, queue, robots working, throughput and the latest events, updated every second."""
+    return HTMLResponse(DASHBOARD.read_text())

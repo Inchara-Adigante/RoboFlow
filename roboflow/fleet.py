@@ -35,10 +35,18 @@ Failures, each recovered without losing a task or doing one twice:
 After a breakdown or a new obstacle every robot re-plans from where it stands: other robots' booked routes may run
 through the cell that just closed. Every tick also checks the task books: no task held by two robots, finished
 twice, or lost (TaskAccountingError, never expected).
+
+Traffic accounting: every tick a robot on its way somewhere either moves or is held up. A task's travel time is
+split into the moves it took (task.moves; anything above task.ideal is a detour) and the ticks its robot was held
+up waiting for other robots (task.held). Fleet.held_at counts held-up ticks per cell (where the jams are) and
+Fleet.held_why per cause:
+    destination occupied   another robot is standing on the rack face or station this one is heading for
+    yielding               the booked route itself waits here, to let another robot through first
+    re-planning            no route this tick (the way is booked up); trying again shortly
 """
 import copy
 import math
-from collections import deque
+from collections import Counter, deque
 import random
 import time
 from dataclasses import dataclass, field
@@ -48,6 +56,7 @@ from roboflow.traffic import DistanceCache, Reservations, plan
 
 PICK_TICKS = 2
 DROP_TICKS = 2
+QUEUE_NEAR = 4          # a robot whose packing station is taken waits this close to it, not where it stands
 
 
 class CollisionError(AssertionError):
@@ -85,6 +94,8 @@ class Task:
     failures: list[str] = field(default_factory=list)   # why earlier attempts were handed back
     returned_at: int | None = None      # tick it last went back to the queue (for recovery times)
     ideal: int = 0                      # shortest possible travel for the attempt that finished it
+    moves: int = 0                      # moves its robot made on the way to the rack and on to the station
+    held: int = 0                       # ticks its robot stood still on the way, held up by other robots
 
 
 @dataclass
@@ -112,7 +123,8 @@ class Robot:
 
 
 class Fleet:
-    def __init__(self, wh: Warehouse, robots: int = 10, allocation: str = "nearest", battery: Battery | None = None):
+    def __init__(self, wh: Warehouse, robots: int = 10, allocation: str = "nearest", battery: Battery | None = None,
+                 queue_near_station: bool = True):
         if robots > len(wh.chargers):
             raise ValueError(f"{robots} robots but only {len(wh.chargers)} chargers")
         if allocation not in ("nearest", "first_free", "external"):
@@ -136,6 +148,10 @@ class Fleet:
         self.plan_failures = 0
         self.step_asides = 0
         self.plan_ms: list[float] = []
+        self.held_at: Counter[Cell] = Counter()          # cell -> ticks robots spent held up there
+        self.held_why: Counter[str] = Counter()          # cause -> held-up ticks (see the module docstring)
+        self.plan_ms_found: list[float] = []             # planner time of the plans that found a route
+        self.queue_near_station = queue_near_station
         self.submitted = 0
         self._next_id = 1
 
@@ -236,6 +252,7 @@ class Fleet:
         for r in self.robots:
             self._advance(r)
         self._check(before)
+        self._count_traffic(before)
         self.t += 1
         for r in self.robots:
             self._arrive(r)
@@ -245,6 +262,26 @@ class Fleet:
         self._check_tasks()
         if self.t % 50 == 0:
             self.res.forget_before(self.t - 1)
+
+    def _count_traffic(self, before: dict[str, Cell]) -> None:
+        for r in self.robots:
+            if r.phase not in ("to_pick", "to_drop", "returning"):
+                continue                                 # picking, dropping, idle or broken: not travelling
+            moved = r.pos != before[r.robot_id]
+            if not moved:
+                self.held_at[r.pos] += 1
+                park = self.res.parked.get(r.target)
+                if park and park[0] != r.robot_id and r.needs_route:
+                    self.held_why["destination occupied"] += 1
+                elif r.needs_route:
+                    self.held_why["re-planning"] += 1
+                else:
+                    self.held_why["yielding"] += 1
+            if r.task is not None and r.phase != "returning":
+                if moved:
+                    r.task.moves += 1
+                else:
+                    r.task.held += 1
 
     def _robot(self, robot_id: str) -> Robot:
         return next(r for r in self.robots if r.robot_id == robot_id)
@@ -275,6 +312,7 @@ class Fleet:
     def _start(self, robot: Robot, task: Task) -> None:
         task.robot, task.assigned, task.start = robot.robot_id, self.t, robot.pos
         task.ideal = (self.dist.between(robot.pos, task.pick) or 0) + (self.dist.between(task.pick, task.drop) or 0)
+        task.moves = task.held = 0                       # count the attempt that finishes it
         task.attempts += 1
         if task.returned_at is not None:
             self.recovery_ticks.append(self.t - task.returned_at)
@@ -322,11 +360,35 @@ class Fleet:
                 self.plan_failures += 1
                 r.failed_plans += 1
                 r.retry_at = self.t + min(r.failed_plans, 6)
+                if self.queue_near_station and self._station_taken(r) and self._queue_near(r):
+                    continue
                 if r.failed_plans >= 2 and r.resume_target is None and self._in_the_way(r):
                     self._step_aside(r)
                 continue
+            self.plan_ms_found.append(self.plan_ms[-1])
             self.res.book(r.robot_id, path, self.t)
             r.route, r.route_start, r.needs_route, r.failed_plans = path, self.t, False, 0
+
+    def _station_taken(self, r: Robot) -> bool:
+        park = self.res.parked.get(r.target)
+        return (r.phase == "to_drop" and r.resume_target is None and park is not None and park[0] != r.robot_id
+                and (self.dist.between(r.pos, r.target) or 0) > QUEUE_NEAR)
+
+    def _queue_near(self, r: Robot) -> bool:
+        """Drive to a free cell close to the taken station and wait there (instead of blocking an aisle)."""
+        to_goal = self.dist.to(r.target)
+        wanted = {o.target for o in self.robots if o.target is not None} | {o.pos for o in self.robots}
+        spots = sorted((d, c) for c, d in to_goal.items()
+                       if 2 <= d <= QUEUE_NEAR and c not in wanted and c not in self.res.parked
+                       and self.wh.kind(c) == ".")
+        for _, cell in spots[:12]:
+            path = plan(self.wh, self.res, self.dist, r.robot_id, r.pos, cell, self.t)
+            if path:
+                self.res.book(r.robot_id, path, self.t)
+                r.resume_target, r.target = r.target, cell
+                r.route, r.route_start, r.needs_route = path, self.t, False
+                return True
+        return False
 
     def _in_the_way(self, r: Robot) -> bool:
         return any(o.target == r.pos and o.needs_route for o in self.robots if o is not r)

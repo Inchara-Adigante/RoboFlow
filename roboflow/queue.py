@@ -127,3 +127,12 @@ class TaskQueue:
 
     def depth(self) -> dict[str, int]:
         return {"ready": self.r.zcard(READY), "leased": self.r.zcard(LEASED)}
+
+    def snapshot(self, now: float | None = None) -> dict:
+        """Queue state for monitoring: depths, leases past their deadline not yet swept, and who holds what."""
+        now = now or time.time()
+        with self.r.pipeline() as p:
+            p.zcard(READY).zcard(LEASED).zcount(LEASED, "-inf", now).hgetall(OWNER)
+            ready, leased, expired, owners = p.execute()
+        return {"ready": ready, "leased": leased, "expired_not_swept": expired,
+                "holders": {int(t): r for t, r in owners.items()}}

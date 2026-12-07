@@ -10,8 +10,13 @@ Fleet benchmarks on the 50 x 50 warehouse. Writes docs/fleet_benchmark.json.
     5. live recovery  the same with robots breaking down: half report it (POST /tasks/{id}/fail), half go silent and
                     their 2 s lease (renewed by heartbeats while working) runs out. Measures the wall time until
                     another robot claims the task, then checks PostgreSQL: every task completed exactly once.
+    6. traffic      routing under traffic: 1 to 20 robots (the warehouse with 20 chargers), 200 tasks queued at once
+                    (mean of 3 seeds). How much longer each trip takes than the shortest route on an empty floor,
+                    split into detours and time held up by other robots; where and why robots get held up;
+                    planner time. Run twice: robots whose packing station is taken wait where they stand (the
+                    stage 3 behaviour) or drive to a spot near the station and queue there (the default now).
 
-Usage: python scripts/benchmark_fleet.py [--skip-live] [--only scaling,allocation,recovery,live,live_recovery]
+Usage: python scripts/benchmark_fleet.py [--skip-live] [--only scaling,allocation,recovery,live,live_recovery,traffic]
 """
 import argparse
 import json
@@ -33,6 +38,75 @@ from roboflow.grid import Warehouse  # noqa: E402
 
 WH = Warehouse.from_file(ROOT / "layouts" / "warehouse_50x50.txt")
 SEEDS = (1, 2, 3)
+
+
+def zone(wh: Warehouse, cell) -> str:
+    """Which part of the floor a cell is in (see scripts/make_layout.py for the layout)."""
+    r, c = cell
+    if r >= wh.height - 3:
+        return "in front of the packing stations"
+    if r >= 42:
+        return "staging area"
+    if c >= wh.width - 3:
+        return "charger lane"
+    if r <= 1:
+        return "top aisle"
+    return "between the racks"
+
+
+def pct(xs: list[float], q: float) -> float:
+    xs = sorted(xs)
+    return xs[min(int(len(xs) * q), len(xs) - 1)]
+
+
+def traffic() -> list[dict]:
+    wh = Warehouse.from_file(ROOT / "layouts" / "warehouse_50x50_20.txt")
+    rows = []
+    for robots, queue in [(n, q) for q in (False, True) for n in (1, 2, 5, 10, 15, 20)]:
+        trips, plans, held_at, why, ticks, done, step_asides, retries = [], [], {}, {}, 0, 0, 0, 0
+        for seed in SEEDS:
+            f = Fleet(wh, robots=robots, queue_near_station=queue)
+            for rack, station in random_tasks(wh, 200, seed=seed):
+                f.submit(rack, station)
+            f.run_until_done()
+            trips += [t for t in f.finished if t.ideal > 0]
+            plans += f.plan_ms_found
+            for cause, n in f.held_why.items():
+                why[cause] = why.get(cause, 0) + n
+            for cell, n in f.held_at.items():
+                held_at[cell] = held_at.get(cell, 0) + n
+            ticks, done = ticks + f.t, done + len(f.finished)
+            step_asides, retries = step_asides + f.step_asides, retries + f.plan_failures
+        stretch = [(t.moves + t.held) / t.ideal for t in trips]
+        ideal = sum(t.ideal for t in trips)
+        detour = sum(t.moves for t in trips) - ideal
+        held = sum(t.held for t in trips)
+        zones: dict[str, int] = {}
+        for cell, n in held_at.items():
+            zones[zone(wh, cell)] = zones.get(zone(wh, cell), 0) + n
+        total_held = max(sum(zones.values()), 1)
+        rows.append({
+            "robots": robots,
+            "waiting_for_a_taken_station": "near the station" if queue else "where the robot stands",
+            "tasks_per_100_ticks": round(100 * done / ticks, 2),
+            "trip_vs_shortest_median": round(statistics.median(stretch), 2),
+            "trip_vs_shortest_p95": round(pct(stretch, 0.95), 2),
+            "extra_travel_pct": round(100 * (detour + held) / ideal, 1),
+            "extra_from_detours_pct": round(100 * detour / ideal, 1),
+            "extra_from_being_held_pct": round(100 * held / ideal, 1),
+            "trips_never_held_pct": round(100 * sum(t.held == 0 for t in trips) / len(trips), 1),
+            "held_by_zone_pct": {z: round(100 * n / total_held, 1) for z, n in sorted(zones.items(), key=lambda x: -x[1])},
+            "held_by_cause_pct": {c: round(100 * n / max(sum(why.values()), 1), 1)
+                                  for c, n in sorted(why.items(), key=lambda x: -x[1])},
+            "routes_per_task": round(len(plans) / done, 2),
+            "failed_plans_per_task": round(retries / done, 2),
+            "step_asides_per_100_tasks": round(100 * step_asides / done, 1),
+            "plan_ms_median": round(statistics.median(plans), 3),      # plans that found a route
+            "plan_ms_p95": round(pct(plans, 0.95), 3),
+            "plan_ms_p99": round(pct(plans, 0.99), 3),
+        })
+        print(f"traffic  {robots:>2} robots, queue near station {queue}: {rows[-1]}", flush=True)
+    return rows
 
 
 def mean_stats(runs: list[dict]) -> dict:
@@ -260,7 +334,7 @@ def live_recovery(n_tasks: int = 200, robots: int = 10, tick_seconds: float = 0.
 
 
 PARTS = {"scaling": scaling, "allocation": allocation, "recovery": recovery, "live": live,
-         "live_recovery": live_recovery}
+         "live_recovery": live_recovery, "traffic": traffic}
 
 
 def main() -> None:

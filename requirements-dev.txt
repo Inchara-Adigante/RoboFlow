@@ -1,1 +1,2 @@
 pillow==11.0.0     # scripts/animate_fleet.py only
+playwright==1.49.1 # scripts/screenshot_dashboard.py only

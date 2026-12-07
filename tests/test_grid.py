@@ -68,15 +68,16 @@ def test_invalid_layouts_are_rejected(layout, message):
         Warehouse.from_text(layout)
 
 
-def test_default_50x50_layout_matches_its_generator():
+def test_the_50x50_layouts_match_their_generator():
     import importlib.util
     path = Path(__file__).resolve().parents[1] / "scripts" / "make_layout.py"
     spec = importlib.util.spec_from_file_location("make_layout", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    wh = Warehouse.from_file(mod.OUT)
-    assert wh.rows == mod.build()
-    assert (wh.height, wh.width, len(wh.racks), len(wh.packing), len(wh.chargers)) == (50, 50, 1050, 6, 10)
+    for name, chargers in (("warehouse_50x50.txt", 10), ("warehouse_50x50_20.txt", 20)):
+        wh = Warehouse.from_file(mod.LAYOUTS / name)
+        assert wh.rows == mod.build(chargers)
+        assert (wh.height, wh.width, len(wh.racks), len(wh.packing), len(wh.chargers)) == (50, 50, 1050, 6, chargers)
 
 
 def test_rack_names_never_resolve_to_a_charger():

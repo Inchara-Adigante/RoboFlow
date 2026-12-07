@@ -1,0 +1,37 @@
+{
+  "per_request": {
+    "calls": 20000,
+    "bare_us": 0.27,
+    "with_metrics_us": 1.29,
+    "overhead_us_per_request": 1.02
+  },
+  "per_scrape": [
+    {
+      "tasks": 1000,
+      "events": 3000,
+      "events_last_5_min": 230,
+      "metrics_ms_median": 3.6,
+      "metrics_ms_p95": 5.1,
+      "metrics_summary_ms_median": 3.2,
+      "metrics_summary_ms_p95": 3.9
+    },
+    {
+      "tasks": 10000,
+      "events": 30000,
+      "events_last_5_min": 2282,
+      "metrics_ms_median": 10.9,
+      "metrics_ms_p95": 12.0,
+      "metrics_summary_ms_median": 4.7,
+      "metrics_summary_ms_p95": 5.4
+    },
+    {
+      "tasks": 100000,
+      "events": 300000,
+      "events_last_5_min": 22661,
+      "metrics_ms_median": 76.1,
+      "metrics_ms_p95": 96.1,
+      "metrics_summary_ms_median": 22.3,
+      "metrics_summary_ms_p95": 23.8
+    }
+  ]
+}

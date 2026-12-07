@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoboFlow Live</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d2422; --muted: #66706c; --line: #e3e0d6;
+    --accent: #00798c; --ok: #2a9d5c; --warn: #c27c0e; --bad: #c8414f; --bar: #00798c; --bar2: #b9b3a3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #121614; --panel: #1b201e; --ink: #e8ebe9; --muted: #9aa5a0; --line: #2c3431;
+            --accent: #3fb6c6; --ok: #4cc27f; --warn: #e0a526; --bad: #ef6b78; --bar: #3fb6c6; --bar2: #4a524f; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin-bottom: 16px; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+  .status { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.live { background: var(--ok); } .dot.stale { background: var(--bad); }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .tile, section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  .tile { padding: 12px 14px; }
+  .tile .label { color: var(--muted); font-size: 12.5px; }
+  .tile .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .tile .sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .tile.alert .value { color: var(--bad); }
+  @media (max-width: 760px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
+  section { margin-top: 12px; padding: 14px; }
+  h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; }
+  .row { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
+  @media (max-width: 760px) { .row { grid-template-columns: 1fr; } }
+  .row section { margin-top: 12px; }
+  svg { width: 100%; height: 120px; display: block; }
+  .legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--muted); font-size: 13px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; border-top: none; }
+  td.detail { white-space: normal; color: var(--muted); min-width: 160px; }
+  .s { font-weight: 600; }
+  .s-completed { color: var(--ok); } .s-failed, .s-cancelled { color: var(--bad); }
+  .s-assigned, .s-in_progress { color: var(--accent); } .s-queued { color: var(--warn); }
+  footer { color: var(--muted); font-size: 12px; margin-top: 14px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>RoboFlow Live</h1>
+    <span class="status"><span class="dot" id="dot"></span><span id="status">connecting…</span></span>
+  </header>
+
+  <div class="tiles">
+    <div class="tile"><div class="label">Waiting for a robot</div><div class="value" id="ready">–</div><div class="sub" id="ready-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Robots working</div><div class="value" id="working">–</div><div class="sub" id="leased">&nbsp;</div></div>
+    <div class="tile"><div class="label">Completed, last minute</div><div class="value" id="done-min">–</div><div class="sub" id="done-total">&nbsp;</div></div>
+    <div class="tile"><div class="label">Queue wait, p95</div><div class="value" id="wait">–</div><div class="sub" id="wait-sub">&nbsp;</div></div>
+    <div class="tile"><div class="label">Task time, p95</div><div class="value" id="cycle">–</div><div class="sub" id="cycle-sub">&nbsp;</div></div>
+    <div class="tile" id="silent-tile"><div class="label">Silent robots, not yet requeued</div><div class="value" id="silent">–</div><div class="sub" id="requeued">&nbsp;</div></div>
+    <div class="tile" id="failed-tile"><div class="label">Failed for good</div><div class="value" id="failed">–</div><div class="sub" id="retried">&nbsp;</div></div>
+    <div class="tile"><div class="label">Robot API calls, p95</div><div class="value" id="api">–</div><div class="sub">claim, heartbeat, complete, fail</div></div>
+  </div>
+
+  <div class="row">
+    <section>
+      <h2>Tasks completed per second (last 2 minutes)</h2>
+      <svg id="chart" viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-label="Tasks completed per second"></svg>
+      <div class="legend"><span id="peak"></span><span id="created"></span></div>
+    </section>
+    <section>
+      <h2>Robots holding a task</h2>
+      <div class="chips" id="robots"><span class="empty">none</span></div>
+    </section>
+  </div>
+
+  <section>
+    <h2>Latest task events</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Time</th><th>Task</th><th>Status</th><th>Robot</th><th>Rack → station</th><th>Detail</th></tr></thead>
+        <tbody id="events"><tr><td colspan="6" class="empty">no events yet</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>Updated every second from <a href="/metrics/summary">/metrics/summary</a>. Prometheus can scrape
+    <a href="/metrics">/metrics</a>. Task numbers come from PostgreSQL and Redis, so they are the same on every API worker.</footer>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const history = [];          // tasks completed between consecutive polls
+let last = null, failures = 0;
+
+function secs(x) {
+  if (x === null || x === undefined) return "–";
+  return x < 1 ? `${Math.round(x * 1000)} ms` : x < 120 ? `${x.toFixed(1)} s` : `${(x / 60).toFixed(1)} min`;
+}
+
+function set(id, text) { $(id).textContent = text; }
+
+function chart() {
+  const svg = $("chart"), n = 120, w = 600 / n, h = 120;
+  const data = history.slice(-n);
+  const peak = Math.max(1, ...data);
+  const bars = data.map((v, i) => {
+    const x = (n - data.length + i) * w, bh = (v / peak) * (h - 4);
+    return `<rect x="${x}" y="${h - bh}" width="${w * 0.8}" height="${bh}" rx="1" fill="var(--bar)"/>`;
+  }).join("");
+  svg.innerHTML = `<line x1="0" y1="${h - 0.5}" x2="600" y2="${h - 0.5}" stroke="var(--line)"/>` + bars;
+  const recent = data.slice(-60), avg = recent.reduce((a, b) => a + b, 0) / Math.max(recent.length, 1);
+  set("peak", `peak ${peak}/s · average ${avg.toFixed(1)}/s over the last minute`);
+}
+
+function render(d) {
+  const t = d.tasks, q = d.queue, ev = d.recent.events;
+  set("ready", q.ready);
+  set("ready-sub", `${t.queued} queued in PostgreSQL`);
+  set("working", d.robots_working.length);
+  set("leased", `${q.leased} task${q.leased === 1 ? "" : "s"} leased`);
+  set("done-min", ev.completed || 0);
+  set("done-total", `${t.completed} completed in total`);
+  set("wait", secs(d.recent.wait_seconds.p95));
+  set("wait-sub", `median ${secs(d.recent.wait_seconds.p50)} · ${d.recent.wait_seconds.n} claims`);
+  set("cycle", secs(d.recent.cycle_seconds.p95));
+  set("cycle-sub", `median ${secs(d.recent.cycle_seconds.p50)} · ${d.recent.cycle_seconds.n} done`);
+  set("silent", q.expired_not_swept);
+  $("silent-tile").classList.toggle("alert", q.expired_not_swept > 0);
+  set("requeued", `${ev.requeued_silent_robot || 0} requeued in the last minute`);
+  set("failed", t.failed);
+  $("failed-tile").classList.toggle("alert", t.failed > 0);
+  set("retried", `${ev.requeued_after_failure || 0} retried after a reported failure, last minute`);
+  set("api", d.robot_call_p95_ms === null ? "–" : `≤ ${d.robot_call_p95_ms} ms`);
+  set("created", `${ev.created || 0} new tasks in the last minute`);
+
+  const robots = $("robots");
+  robots.replaceChildren(...(d.robots_working.length ? d.robots_working.map((r) => {
+    const c = document.createElement("span"); c.className = "chip"; c.textContent = r; return c;
+  }) : [Object.assign(document.createElement("span"), { className: "empty", textContent: "none" })]));
+
+  const body = $("events");
+  if (!d.events.length) return;
+  body.replaceChildren(...d.events.map((e) => {
+    const tr = document.createElement("tr");
+    const cells = [new Date(e.happened_at).toLocaleTimeString(), `#${e.task_id}`, e.status.replace("_", " "),
+                   e.robot_id || "–", `${e.rack} → ${e.destination}`, e.detail || ""];
+    cells.forEach((text, i) => {
+      const td = document.createElement("td"); td.textContent = text;
+      if (i === 2) td.className = `s s-${e.status}`;
+      if (i === 5) td.className = "detail";
+      tr.appendChild(td);
+    });
+    return tr;
+  }));
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/metrics/summary", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    if (last) {
+      history.push(Math.max(0, d.tasks.completed - last.tasks.completed));
+      if (history.length > 240) history.shift();
+      chart();
+    }
+    last = d; failures = 0;
+    render(d);
+    $("dot").className = "dot live";
+    set("status", `live · ${new Date(d.at * 1000).toLocaleTimeString()}`);
+  } catch (e) {
+    failures += 1;
+    $("dot").className = "dot stale";
+    set("status", `can't reach the API (${failures} tries) · showing the last numbers`);
+  }
+}
+
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>
