@@ -9,7 +9,7 @@ a backend with REST APIs, Redis task queues and PostgreSQL persistence.
 > **Status: complete.** The 50 × 50 warehouse, A\* routing, the task backend (REST API, Redis queue, PostgreSQL),
 > a 10-robot fleet with dynamic allocation and collision-free traffic, failure recovery (breakdowns, blocked aisles,
 > batteries, silent robots) and live monitoring (Prometheus metrics and a monitor page) are built, tested and
-> benchmarked. 102 tests; every stage on the [roadmap](#roadmap) is done.
+> benchmarked. 104 tests; every stage on the [roadmap](#roadmap) is done.
 
 ## Targets
 
@@ -257,7 +257,10 @@ How the queue stays correct:
   other robots at once; a robot that just goes quiet stops sending heartbeats, and its leases run out. A task that
   breaks 3 robots is marked failed instead of breaking a 4th.
 - **Recovery runs by itself.** A background sweeper requeues expired leases every few seconds, and keeps running
-  through a temporary outage.
+  through a temporary outage. It records the task as queued in PostgreSQL **before** putting it back in Redis. The
+  other order had a race: a robot claiming in between was refused (the database still said "assigned"), the claim
+  dropped the task from Redis, and the task was left queued in the database but in no queue until a restart.
+  `tests/test_sweeper_race.py` replays that interleaving.
 
 The database rejects impossible states on its own: a finished task must have a finish time, and an assigned task
 must name its robot. Every status change is written to `task_events`, the trail used later for throughput and
@@ -423,7 +426,7 @@ sum by (reason) (rate(roboflow_tasks_requeued_total[5m]))                 # why 
 make venv      # virtualenv + dependencies
 python scripts/migrate.py --reset   # create the PostgreSQL database (DATABASE_URL, default postgresql:///roboflow)
 make run       # API on http://localhost:8000/docs
-make test      # 102 tests (needs PostgreSQL and Redis running)
+make test      # 104 tests (needs PostgreSQL and Redis running)
 ```
 
 Or with Docker: `docker compose up --build` starts the API with Redis and PostgreSQL. The API container applies

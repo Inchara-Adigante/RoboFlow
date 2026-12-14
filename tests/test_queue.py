@@ -59,7 +59,7 @@ def test_expired_lease_goes_back_to_the_front_of_its_priority(q):
     assert q.claim("R1", lease_seconds=0.05) == 12
     assert q.claim("R2", lease_seconds=60) == 10
     time.sleep(0.1)
-    assert q.requeue_expired() == [12]                     # R1 went silent; R2's lease is still valid
+    assert q.requeue(q.expired()) == [12]                  # R1 went silent; R2's lease is still valid
     assert q.owner(12) is None and q.owner(10) == "R2"
     assert q.claim("R3") == 12                             # back first, still priority 1
     assert q.claim("R3") == 11
@@ -92,6 +92,18 @@ def test_only_the_lease_holder_can_extend_it(q):
     assert not q.extend(1, "R2", 60)                     # not R2's task
     assert q.extend(1, "R1", 60)
     time.sleep(0.1)
-    assert q.requeue_expired() == []                     # extended: still R1's
+    assert q.expired() == []                             # extended: still R1's
     q.ack(1)
     assert not q.extend(1, "R1", 60)                     # finished tasks can't be extended
+
+
+def test_requeue_moves_only_tasks_still_leased(q):
+    q.enqueue(21, 2)
+    q.enqueue(22, 4)
+    assert q.claim("R1", lease_seconds=0.01) == 21
+    assert q.claim("R2", lease_seconds=60) == 22
+    time.sleep(0.05)
+    assert q.expired() == [21]                           # finding them moves nothing
+    assert q.depth() == {"ready": 0, "leased": 2}
+    assert q.requeue([21, 99]) == [21]                   # 99 isn't leased: skipped
+    assert q.owner(21) is None and q.claim("R3") == 21   # back at the front, claimable

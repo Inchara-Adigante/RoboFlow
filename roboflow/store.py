@@ -119,10 +119,11 @@ def fail_task(con, task_id: int, robot_id: str, reason: str) -> tuple[bool, int]
         return retry, row["priority"]
 
 
-def return_to_queue(con, task_ids: list[int], detail: str) -> int:
-    """Tasks whose robot stopped responding go back to 'queued' (the Redis lease already expired)."""
+def return_to_queue(con, task_ids: list[int], detail: str) -> list[int]:
+    """Tasks whose robot stopped responding go back to 'queued'. Returns the ids that were still open (a task
+    completed or failed just before its lease ran out is left alone)."""
     if not task_ids:
-        return 0
+        return []
     with con.transaction():
         rows = con.execute("""
             UPDATE tasks SET status = 'queued', robot_id = NULL, updated_at = now()
@@ -131,7 +132,7 @@ def return_to_queue(con, task_ids: list[int], detail: str) -> int:
         for r in rows:
             con.execute("INSERT INTO task_events (task_id, status, detail) VALUES (%s, 'queued', %s)",
                         (r["task_id"], detail))
-        return len(rows)
+        return [r["task_id"] for r in rows]
 
 
 def waiting_tasks(con) -> list[tuple[int, int, int]]:

@@ -8,9 +8,9 @@ Redis task queue with leases (the pattern behind SQS visibility timeouts).
 
 claim() moves the best ready task to `leased` in one Lua script, so two robots can never claim the same task.
 A robot that finishes calls ack(); a robot on a long trip extends its leases with heartbeats (extend()); one that
-disappears simply lets its lease run out, and requeue_expired() puts
-the task back at the front of its priority. PostgreSQL stays the source of truth: if Redis is wiped, rebuild()
-re-queues every task the database says is still waiting.
+disappears simply lets its lease run out: the API's sweeper finds those with expired(), records them as queued in
+PostgreSQL, then requeue() puts them back at the front of their priority. PostgreSQL stays the source of truth: if
+Redis is wiped, rebuild() re-queues every task the database says is still waiting.
 """
 import time
 
@@ -28,20 +28,22 @@ redis.call('HSET', KEYS[3], ids[1], ARGV[2])
 return ids[1]
 """
 
-REQUEUE_EXPIRED = """
-local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
-for _, id in ipairs(ids) do
-    local prio = tonumber(redis.call('HGET', KEYS[4], id) or '5')
-    redis.call('ZREM', KEYS[1], id)
-    redis.call('HDEL', KEYS[3], id)
-    redis.call('ZADD', KEYS[2], 'NX', prio * tonumber(ARGV[2]), id)
-end
-return ids
-"""
-
 EXTEND = """
 if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then return 0 end
 return redis.call('ZADD', KEYS[1], 'XX', 'CH', ARGV[3], ARGV[1]) + 1
+"""
+
+REQUEUE = """
+local moved = {}
+for _, id in ipairs(ARGV) do
+    if redis.call('ZREM', KEYS[1], id) == 1 then
+        local prio = tonumber(redis.call('HGET', KEYS[4], id) or '5')
+        redis.call('HDEL', KEYS[3], id)
+        redis.call('ZADD', KEYS[2], 'NX', prio * 10000000000000, id)    -- PRIORITY_WEIGHT: front of its priority
+        table.insert(moved, id)
+    end
+end
+return moved
 """
 
 
@@ -53,8 +55,8 @@ class TaskQueue:
     def __init__(self, client: redis.Redis):
         self.r = client
         self._claim = client.register_script(CLAIM)
-        self._requeue = client.register_script(REQUEUE_EXPIRED)
         self._extend = client.register_script(EXTEND)
+        self._requeue_ids = client.register_script(REQUEUE)
 
     @classmethod
     def from_url(cls, url: str) -> "TaskQueue":
@@ -90,10 +92,16 @@ class TaskQueue:
             p.zadd(READY, {str(task_id): score(priority, 0)}, nx=True)       # 0 = front of its priority
             p.execute()
 
-    def requeue_expired(self, now: float | None = None) -> list[int]:
-        """Tasks whose robot went silent past the lease go back to the front of the queue."""
-        ids = self._requeue(keys=[LEASED, READY, OWNER, PRIO], args=[now or time.time(), PRIORITY_WEIGHT])
-        return [int(i) for i in ids]
+    def expired(self, now: float | None = None) -> list[int]:
+        """Leased tasks whose deadline has passed (nothing is moved)."""
+        return [int(i) for i in self.r.zrangebyscore(LEASED, "-inf", now or time.time())]
+
+    def requeue(self, task_ids: list[int]) -> list[int]:
+        """Move these leased tasks back to the front of their priority, in one step. Ids no longer leased are
+        skipped. Used after PostgreSQL has already recorded them as queued."""
+        if not task_ids:
+            return []
+        return [int(i) for i in self._requeue_ids(keys=[LEASED, READY, OWNER, PRIO], args=[str(i) for i in task_ids])]
 
     def rebuild(self, waiting: list[tuple[int, int, int]]) -> int:
         """Re-queue (task_id, priority, created_ms) rows from the database; already-queued ids are left alone."""
