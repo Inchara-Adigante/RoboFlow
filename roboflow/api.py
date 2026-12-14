@@ -55,14 +55,25 @@ async def lifespan(app: FastAPI):
 
 
 def sweep_expired(app: FastAPI) -> list[int]:
-    """Requeue tasks whose robot stopped responding: Redis lease first, then the database record."""
-    ids = app.state.queue.requeue_expired()
-    if ids:
-        with app.state.pool.connection() as con:
-            store.return_to_queue(con, ids, "lease expired: robot stopped responding")
-        metrics.REQUEUED.labels("lease_expired").inc(len(ids))
-        log.info("requeued %d task(s) from silent robots: %s", len(ids), ids)
-    return ids
+    """Requeue tasks whose robot stopped responding.
+
+    PostgreSQL first, then Redis. The other way round, a robot claiming in between would find the task still
+    'assigned' in PostgreSQL, the claim would drop it from Redis, and PostgreSQL would then mark it 'queued':
+    stranded until the next restart. Recorded first, a task is only back in the queue once PostgreSQL agrees.
+    """
+    queue = app.state.queue
+    ids = queue.expired()
+    if not ids:
+        return []
+    with app.state.pool.connection() as con:
+        reopened = store.return_to_queue(con, ids, "lease expired: robot stopped responding")
+    moved = queue.requeue(reopened)
+    for task_id in set(ids) - set(reopened):            # finished just before its lease ran out: forget it
+        queue.ack(task_id)
+    if moved:
+        metrics.REQUEUED.labels("lease_expired").inc(len(moved))
+        log.info("requeued %d task(s) from silent robots: %s", len(moved), moved)
+    return moved
 
 
 def requeue_loop(app: FastAPI, stop: threading.Event) -> None:
